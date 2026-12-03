@@ -12,6 +12,13 @@ export type DemoRow = {
   status: string;
 };
 
+type DemoSectionProps = {
+  id: string;
+  title: string;
+  description: string;
+  rows: DemoRow[];
+};
+
 type DemoDashboardProps = {
   title: string;
   description: string;
@@ -23,6 +30,53 @@ type DemoDashboardProps = {
   asideDescription: string;
   asideContent: ReactNode;
 };
+
+function DemoRows({ rows }: { rows: DemoRow[] }) {
+  return rows.length ? (
+    <div className="simple-list">
+      {rows.map((row) => (
+        <div className="list-row" key={row.title}>
+          <div className="list-main">
+            <strong>{row.title}</strong>
+            <span>{row.detail}</span>
+          </div>
+          <span className="status-pill" data-status={row.status}>
+            {row.status}
+          </span>
+        </div>
+      ))}
+    </div>
+  ) : (
+    <div className="empty-state">There are no demo records to show.</div>
+  );
+}
+
+export function DemoSection({
+  id,
+  title,
+  description,
+  rows,
+}: DemoSectionProps) {
+  return (
+    <section
+      aria-labelledby={`${id}-title`}
+      className="workspace-section"
+      id={id}
+    >
+      <div className="page-heading section-heading">
+        <div>
+          <span className="eyebrow">Demo records</span>
+          <h2 id={`${id}-title`}>{title}</h2>
+          <p>{description}</p>
+        </div>
+        <span className="demo-badge">Illustrative only</span>
+      </div>
+      <div className="content-card">
+        <DemoRows rows={rows} />
+      </div>
+    </section>
+  );
+}
 
 export function DemoDashboard({
   title,
@@ -65,23 +119,7 @@ export function DemoDashboard({
             </div>
             <span className="demo-badge">Sample</span>
           </div>
-          {rows.length ? (
-            <div className="simple-list">
-              {rows.map((row) => (
-                <div className="list-row" key={row.title}>
-                  <div className="list-main">
-                    <strong>{row.title}</strong>
-                    <span>{row.detail}</span>
-                  </div>
-                  <span className="status-pill" data-status={row.status}>
-                    {row.status}
-                  </span>
-                </div>
-              ))}
-            </div>
-          ) : (
-            <div className="empty-state">There are no demo records to show.</div>
-          )}
+          <DemoRows rows={rows} />
         </section>
 
         <aside className="content-card">

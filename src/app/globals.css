@@ -361,9 +361,28 @@ a {
 }
 
 .nav-link:hover,
-.nav-link[aria-current="page"] {
+.panel-page:not(:has(:target)) .nav-link[aria-current="page"],
+push to main.panel-page:has(#overview:target) .nav-link[href$="#overview"],
+.panel-page:has(#employees:target) .nav-link[href$="#employees"],
+.panel-page:has(#partners:target) .nav-link[href$="#partners"],
+.panel-page:has(#products:target) .nav-link[href$="#products"],
+.panel-page:has(#campaigns:target) .nav-link[href$="#campaigns"],
+.panel-page:has(#reports:target) .nav-link[href$="#reports"],
+.panel-page:has(#leads:target) .nav-link[href$="#leads"],
+.panel-page:has(#performance:target) .nav-link[href$="#performance"],
+.panel-page:has(#referrals:target) .nav-link[href$="#referrals"],
+.panel-page:has(#commissions:target) .nav-link[href$="#commissions"],
+.panel-page:has(#payouts:target) .nav-link[href$="#payouts"] {
   background: var(--purple-soft);
   color: var(--purple);
+}
+
+.workspace-section {
+  scroll-margin-top: 82px;
+}
+
+.workspace-section + .workspace-section {
+  margin-top: 34px;
 }
 
 .panel-content {
@@ -384,6 +403,12 @@ a {
   margin: 6px 0 5px;
   font-size: clamp(25px, 5vw, 34px);
   letter-spacing: -0.055em;
+}
+
+.section-heading h2 {
+  margin: 6px 0 5px;
+  font-size: clamp(22px, 4vw, 28px);
+  letter-spacing: -0.045em;
 }
 
 .page-heading p {
@@ -468,6 +493,10 @@ a {
 .content-card {
   min-width: 0;
   padding: 17px;
+}
+
+.section-heading {
+  margin-bottom: 14px;
 }
 
 .card-heading {

@@ -10,7 +10,7 @@ const panelDetails: Record<
   ADMIN: {
     title: "Admin",
     nav: [
-      { label: "Overview", href: "/admin" },
+      { label: "Overview", href: "/admin#overview" },
       { label: "Employees", href: "/admin#employees" },
       { label: "Partners", href: "/admin#partners" },
       { label: "Products", href: "/admin#products" },
@@ -21,7 +21,7 @@ const panelDetails: Record<
   EMPLOYEE: {
     title: "Employee",
     nav: [
-      { label: "Overview", href: "/employee" },
+      { label: "Overview", href: "/employee#overview" },
       { label: "Partners", href: "/employee#partners" },
       { label: "Leads", href: "/employee#leads" },
       { label: "Performance", href: "/employee#performance" },
@@ -30,7 +30,7 @@ const panelDetails: Record<
   PARTNER: {
     title: "Partner",
     nav: [
-      { label: "Overview", href: "/partner" },
+      { label: "Overview", href: "/partner#overview" },
       { label: "My referrals", href: "/partner#referrals" },
       { label: "Campaigns", href: "/partner#campaigns" },
       { label: "Commissions", href: "/partner#commissions" },
@@ -77,7 +77,12 @@ export function PanelShell({
       <nav aria-label={`${panel.title} navigation`} className="panel-nav">
         {panel.nav.map((item) => (
           <Link
-            aria-current={item.href === currentPath ? "page" : undefined}
+            aria-current={
+              item.href === currentPath ||
+              item.href === `${currentPath}#overview`
+                ? "page"
+                : undefined
+            }
             className="nav-link"
             href={item.href}
             key={item.label}

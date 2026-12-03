@@ -11,7 +11,6 @@ export default async function AdminLayout({
 
   return (
     <PanelShell
-      currentPath="/admin"
       role={user.role}
       userName={user.name}
     >

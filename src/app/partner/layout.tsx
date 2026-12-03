@@ -11,7 +11,6 @@ export default async function PartnerLayout({
 
   return (
     <PanelShell
-      currentPath="/partner"
       role={user.role}
       userName={user.name}
     >

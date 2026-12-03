@@ -11,7 +11,6 @@ export default async function EmployeeLayout({
 
   return (
     <PanelShell
-      currentPath="/employee"
       role={user.role}
       userName={user.name}
     >

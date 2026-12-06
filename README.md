@@ -120,8 +120,10 @@ This project uses the OpenNext Cloudflare adapter. Configure the Worker build
 command as `npm run cf:build` and the deploy command as `npm run cf:deploy`.
 Both `open-next.config.ts` and `wrangler.jsonc` are source-controlled; do not
 depend on deployment-time migration to create them. The Hyperdrive `id` in
-`wrangler.jsonc` must be replaced with the ID of the production Hyperdrive
-configuration bound as `HYPERDRIVE`.
+`wrangler.jsonc` is the production Hyperdrive configuration bound as
+`HYPERDRIVE`. Keep `remote: true` on that binding so OpenNext's deployment
+platform proxy uses the remote Hyperdrive configuration instead of requiring a
+local Postgres connection string.
 
 Create that Hyperdrive configuration from the same Supabase Transaction Pooler
 connection stored as `DATABASE_URL` (project `qxeuryqqoqwiymepbkoz`, Tokyo,

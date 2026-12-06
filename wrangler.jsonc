@@ -21,7 +21,8 @@
   "hyperdrive": [
     {
       "binding": "HYPERDRIVE",
-      "id": "2c970785a02f457991ac8764e90fafaa"
+      "id": "2c970785a02f457991ac8764e90fafaa",
+      "remote": true
     }
   ],
   "observability": {

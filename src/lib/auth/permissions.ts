@@ -1,11 +1,19 @@
 import { getServerSession } from "next-auth";
-import { redirect } from "next/navigation";
+import { redirect, unstable_rethrow } from "next/navigation";
 import { authOptions } from "@/auth";
 import { hasRole, type Role } from "@/lib/auth/roles";
 import { prisma } from "@/lib/prisma";
+import { logServerError } from "@/lib/server-error";
 
 export async function getCurrentUser() {
-  const session = await getServerSession(authOptions);
+  let session;
+  try {
+    session = await getServerSession(authOptions);
+  } catch (error) {
+    unstable_rethrow(error);
+    logServerError("auth.get-session", error);
+    throw error;
+  }
   const userId = session?.user?.id;
 
   if (!userId) {

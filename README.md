@@ -114,6 +114,45 @@ npm test
 npm run build
 ```
 
+## Cloudflare deployment
+
+This project uses the OpenNext Cloudflare adapter. Configure the Worker build
+command as `npm run cf:build` and the deploy command as `npm run cf:deploy`.
+Both `open-next.config.ts` and `wrangler.jsonc` are source-controlled; do not
+depend on deployment-time migration to create them. The Hyperdrive `id` in
+`wrangler.jsonc` must be replaced with the ID of the production Hyperdrive
+configuration bound as `HYPERDRIVE`.
+
+Create that Hyperdrive configuration from the same Supabase Transaction Pooler
+connection stored as `DATABASE_URL` (project `qxeuryqqoqwiymepbkoz`, Tokyo,
+port `6543`, username `postgres.qxeuryqqoqwiymepbkoz`). Prisma uses the
+`HYPERDRIVE` binding at runtime because Workers must use Hyperdrive for
+PostgreSQL TCP connections. Keep `DIRECT_URL` separate: it is the Supabase
+Session Pooler connection (port `5432`) used by Prisma CLI migrations, never by
+the application runtime. Preserve the existing database password in the
+Cloudflare secret and Hyperdrive configuration; do not put it in this
+repository.
+
+Cloudflare recommends a direct Supabase endpoint for Hyperdrive because both
+Hyperdrive and the Supabase Transaction Pooler pool connections. This setup
+retains the required transaction-pooler endpoint, limits the Worker-side pool,
+and must be smoke-tested against the live Supabase project before relying on it.
+
+Configure these production Worker variables/secrets in Cloudflare:
+
+- `DATABASE_URL` (secret): Supabase Transaction Pooler, port `6543`.
+- `DIRECT_URL` (secret): Supabase Session Pooler, port `5432`; migration use only.
+- `NEXTAUTH_URL`: `https://digisathi-app.everytipsff333.workers.dev`.
+- `NEXTAUTH_SECRET` (secret): private random value of at least 32 bytes.
+- `DEMO_PASSWORD` (secret): only needed when running the seed script.
+- `HYPERDRIVE`: binding to the production Hyperdrive configuration ID.
+
+Do not replace existing production secrets just to match these names. Verify
+their existing values and the Hyperdrive origin connection before changing
+production configuration. OpenNext receives Worker bindings from `wrangler`;
+the `nodejs_compat_populate_process_env` flag makes configured variables
+available to code that reads `process.env`, including NextAuth.
+
 ## Project map
 
 - `src/app/admin`, `src/app/employee`, `src/app/partner`: role-protected routes

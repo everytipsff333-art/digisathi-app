@@ -1,7 +1,9 @@
 import Link from "next/link";
+import { unstable_rethrow } from "next/navigation";
 import type { Role } from "@prisma/client";
 import { requireRole } from "@/lib/auth/permissions";
 import { prisma } from "@/lib/prisma";
+import { logServerError } from "@/lib/server-error";
 
 type Metric = { label: string; value: string; note: string };
 
@@ -9,6 +11,16 @@ const currency = (amount: unknown) =>
   `₹${Number(amount ?? 0).toFixed(2)}`;
 
 export async function DashboardPage({ role }: { role: Role }) {
+  try {
+    return await renderDashboardPage({ role });
+  } catch (error) {
+    unstable_rethrow(error);
+    logServerError(`dashboard:${role.toLowerCase()}`, error);
+    throw error;
+  }
+}
+
+async function renderDashboardPage({ role }: { role: Role }) {
   const user = await requireRole([role]);
   let title = "Workspace overview";
   const description = "Current activity from records saved in the DigiSathi demo database.";

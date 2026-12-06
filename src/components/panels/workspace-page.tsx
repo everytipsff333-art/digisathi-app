@@ -1,7 +1,8 @@
 import Link from "next/link";
-import { notFound } from "next/navigation";
+import { notFound, unstable_rethrow } from "next/navigation";
 import type { Role } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
+import { logServerError } from "@/lib/server-error";
 import { requireRole } from "@/lib/auth/permissions";
 import {
   assignLead,
@@ -172,15 +173,23 @@ function StatusFilter({
   );
 }
 
-export async function WorkspacePage({
-  role,
-  section,
-  searchParams,
-}: {
+type WorkspacePageProps = {
   role: Role;
   section: string;
   searchParams: Promise<SearchParams>;
-}) {
+};
+
+export async function WorkspacePage(props: WorkspacePageProps) {
+  try {
+    return await renderWorkspacePage(props);
+  } catch (error) {
+    unstable_rethrow(error);
+    logServerError(`workspace:${props.role.toLowerCase()}/${props.section}`, error);
+    throw error;
+  }
+}
+
+async function renderWorkspacePage({ role, section, searchParams }: WorkspacePageProps) {
   const actor = await requireRole([role]);
   const details = pageDetails[section];
   if (!details) notFound();

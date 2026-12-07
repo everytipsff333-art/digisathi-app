@@ -15,6 +15,7 @@ import {
 import { getEmployeeLeadScope } from "@/lib/employee-scope";
 import { parseIndiaDateTimeLocal } from "@/lib/employee-workflows";
 import { decryptField, encryptField } from "@/lib/field-encryption";
+import { productCategories } from "@/lib/product-categories";
 import {
   allocatePaymentAcrossCommissions,
   getWalletSummary,
@@ -264,7 +265,7 @@ export async function unassignPartner(formData: FormData) {
 
 const productSchema = z.object({
   name: z.string().trim().min(2).max(100),
-  category: z.string().trim().min(2).max(80),
+  category: z.enum(productCategories),
   description: z.string().trim().max(500),
   imageUrl: z.union([
     z.literal(""),

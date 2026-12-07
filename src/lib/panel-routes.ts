@@ -84,17 +84,29 @@ export const panelNavigation: Record<
   ],
 };
 
-export const partnerBottomNavigation = [
-  { label: "Home", href: "/partner", symbol: "⌂" },
-  { label: "Leads", href: "/partner/leads", symbol: "▤" },
-  { label: "Referral", href: "/partner/referrals", symbol: "↗" },
-  { label: "My Team", href: "/partner/team", symbol: "♧" },
-] as const;
-
-export const employeeBottomNavigation = [
-  { label: "Home", href: "/employee", symbol: "⌂" },
-  { label: "Partners", href: "/employee/partners", symbol: "♧" },
-  { label: "Leads", href: "/employee/leads", symbol: "▤" },
-  { label: "Follow-ups", href: "/employee/followups", symbol: "◷" },
-  { label: "Profile", href: "/employee/profile", symbol: "◉" },
-] as const;
+export const mobilePanelNavigation: Record<
+  Role,
+  readonly { label: string; href: string; symbol: string }[]
+> = {
+  ADMIN: [
+    { label: "Home", href: "/admin", symbol: "⌂" },
+    { label: "Leads", href: "/admin/leads", symbol: "▤" },
+    { label: "Partners", href: "/admin/partners", symbol: "♧" },
+    { label: "Employees", href: "/admin/employees", symbol: "◉" },
+    { label: "Payouts", href: "/admin/payouts", symbol: "₹" },
+  ],
+  EMPLOYEE: [
+    { label: "Home", href: "/employee", symbol: "⌂" },
+    { label: "Partners", href: "/employee/partners", symbol: "♧" },
+    { label: "Leads", href: "/employee/leads", symbol: "▤" },
+    { label: "Follow-ups", href: "/employee/followups", symbol: "◷" },
+    { label: "Reports", href: "/employee/reports", symbol: "▥" },
+  ],
+  PARTNER: [
+    { label: "Home", href: "/partner", symbol: "⌂" },
+    { label: "Products", href: "/partner/products", symbol: "◇" },
+    { label: "Referrals", href: "/partner/referrals", symbol: "↗" },
+    { label: "Leads", href: "/partner/leads", symbol: "▤" },
+    { label: "Payouts", href: "/partner/payouts", symbol: "₹" },
+  ],
+};

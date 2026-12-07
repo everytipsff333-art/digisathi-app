@@ -43,13 +43,13 @@ export default async function LoginPage() {
           <div className="eyebrow">Welcome back</div>
           <h2>Sign in to DigiSathi</h2>
           <p className="subtle-copy">
-            Use a local demo account created by the seed command.
+            Sign in with the account created for your DigiSathi role.
           </p>
           <SignInForm />
           <div className="demo-note">
-            <strong>Demo environment only.</strong> Sample accounts and
-            dashboard figures are not connected to a provider, customer, or
-            payment service.
+            <strong>Preview environment.</strong> Referral workflows are
+            available, but provider applications and bank payments are not
+            automated.
           </div>
         </section>
       </div>

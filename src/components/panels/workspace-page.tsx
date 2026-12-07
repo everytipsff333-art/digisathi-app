@@ -49,6 +49,11 @@ import { ConfirmSubmitButton } from "@/components/panels/confirm-submit-button";
 import { FormSubmitButton } from "@/components/panels/form-submit-button";
 import { WithdrawalRequestForm } from "@/components/panels/withdrawal-request-form";
 import { ProductShareButton } from "@/components/panels/product-share-button";
+import {
+  getProductCategory,
+  getProductCategoryAliases,
+  productCategories,
+} from "@/lib/product-categories";
 
 type SearchParams = {
   q?: string;
@@ -101,7 +106,7 @@ type TableRow = {
 const pageDetails: Record<string, { title: string; description: string }> = {
   employees: { title: "Employee management", description: "Manage employee access and partner assignments." },
   partners: { title: "Partner management", description: "Manage partner accounts and employee coverage." },
-  products: { title: "Product management", description: "Maintain the demo catalog and per-product commission rules." },
+  products: { title: "Product management", description: "Manage live offer details, categories, and partner payouts." },
   campaigns: { title: "Campaign management", description: "Create campaigns and control their availability." },
   announcements: { title: "Partner announcements", description: "Send an individual or platform-wide message to active Partners." },
   notifications: { title: "Notifications", description: "Messages addressed to your account." },
@@ -109,8 +114,8 @@ const pageDetails: Record<string, { title: string; description: string }> = {
   leads: { title: "Lead management", description: "Review the referral pipeline and manage authorized lead actions." },
   audit: { title: "Audit log", description: "Review recent administrative and workflow events without exposing secrets." },
   followups: { title: "Follow-up management", description: "Log structured follow-up outcomes for leads assigned to you." },
-  commissions: { title: "Commission management", description: "Review configured demo commission records." },
-  payouts: { title: "Payout management", description: "Review demo requests; no payment is ever sent." },
+  commissions: { title: "Commission management", description: "Review partner earnings from completed referrals." },
+  payouts: { title: "Payout management", description: "Review requests and record confirmed manual payments." },
   referrals: { title: "My referrals", description: "Submit a referral using a pseudonymous label and track its progress." },
   reports: { title: "Business reports", description: "Live summaries calculated from records currently in this database." },
   performance: { title: "Performance", description: "Your assigned partner and lead activity from this database." },
@@ -307,9 +312,8 @@ async function renderWorkspacePage({ role, section, searchParams }: WorkspacePag
         },
       }
     : {};
-  const productCategories = ["Personal Loan", "Bank Accounts", "Insurance", "Credit Cards", "Demat Accounts", "Investment", "Mutual Fund"];
-  const category = role === "PARTNER" && productCategories.includes(params.category ?? "")
-    ? params.category
+  const category = role === "PARTNER"
+    ? getProductCategory(params.category ?? "")
     : undefined;
   const page = Math.max(1, Math.min(10000, Number.parseInt(params.page ?? "1", 10) || 1));
   const take = 10;
@@ -473,8 +477,16 @@ async function renderWorkspacePage({ role, section, searchParams }: WorkspacePag
     const active = role === "PARTNER" ? true : status === "ACTIVE" ? true : status === "INACTIVE" ? false : undefined;
     const where = {
       ...(active === undefined ? {} : { active }),
-      ...(category ? { category } : {}),
-      ...(search ? { OR: [{ name: search }, { category: search }, { description: search }] } : {}),
+      ...((category || search) ? {
+        AND: [
+          ...(category
+            ? [{ category: { in: [...getProductCategoryAliases(category)], mode: "insensitive" as const } }]
+            : []),
+          ...(search
+            ? [{ OR: [{ name: search }, { category: search }, { description: search }] }]
+            : []),
+        ],
+      } : {}),
     };
     const [products, count] = await Promise.all([
       prisma.product.findMany({ where, orderBy: { createdAt: order }, skip, take }),
@@ -715,7 +727,7 @@ async function renderWorkspacePage({ role, section, searchParams }: WorkspacePag
     rows = commissions.map((commission) => ({
       id: commission.id,
       primary: `${commission.partner.name} · ${commission.lead.customerLabel}`,
-      secondary: `${commission.product.name} · Demo amount ₹${Number(commission.amount).toFixed(2)}`,
+      secondary: `${commission.product.name} · Commission ₹${Number(commission.amount).toFixed(2)}`,
       status: commission.status,
       date: commission.createdAt,
     }));
@@ -1148,7 +1160,7 @@ async function renderWorkspacePage({ role, section, searchParams }: WorkspacePag
           <h1>{details.title}</h1>
           <p>{details.description}</p>
         </div>
-        <span className="demo-badge">Database records · demo only</span>
+        <span className="demo-badge">DigiSathi workspace</span>
       </div>
 
       {params.notice ? <p className="notice-banner" role="status">{params.notice}</p> : null}
@@ -1249,14 +1261,14 @@ async function renderWorkspacePage({ role, section, searchParams }: WorkspacePag
 
       {section === "products" && role === "ADMIN" ? (
         <section className="content-card form-card">
-          <div className="card-heading"><div><h2>Add approved demo product</h2><p>Commission amount is a fixed demo amount per completed lead.</p></div></div>
+          <div className="card-heading"><div><h2>Add product to catalog</h2><p>Set the partner payout for each completed lead.</p></div></div>
           <form action={createProduct}>
             <div className="form-grid two-columns">
               <Field label="Product / company name" name="name" required />
-              <Field label="Category" name="category" required />
+              <label className="field-label">Category<select className="form-control" name="category" required><option value="">Select category</option>{productCategories.map((item) => <option key={item} value={item}>{item}</option>)}</select></label>
               <Field label="Commission amount (INR)" name="commissionAmount" required type="number" placeholder="0.00" />
               <label className="field-label">Commission type<select className="form-control" defaultValue="FIXED" name="commissionType"><option value="FIXED">Fixed amount</option><option value="PERCENTAGE">Percentage</option></select></label>
-              <Field label="Description" name="description" placeholder="Optional demo description" />
+              <Field label="Description" name="description" placeholder="Optional description" />
               <Field label="Product image URL (HTTPS)" name="imageUrl" type="url" />
               <Field label="Payout explanation" name="payoutExplanation" />
               <label className="field-label span-all">Terms and conditions<textarea className="form-control" maxLength={10000} name="termsAndConditions" rows={4} /></label>
@@ -1536,7 +1548,15 @@ async function renderWorkspacePage({ role, section, searchParams }: WorkspacePag
                 </select>
               </label>
             ) : null}
-            {category ? <input name="category" type="hidden" value={category} /> : null}
+            {role === "PARTNER" && section === "products" ? (
+              <label className="field-label filter-field">
+                Product category
+                <select className="form-control" defaultValue={category ?? ""} name="category">
+                  <option value="">All categories</option>
+                  {productCategories.map((item) => <option key={item} value={item}>{item}</option>)}
+                </select>
+              </label>
+            ) : null}
             {canSort ? (
               <label className="field-label filter-field">
                 Sort
@@ -1551,9 +1571,54 @@ async function renderWorkspacePage({ role, section, searchParams }: WorkspacePag
           <section aria-label={`${details.title} records`} className="content-card">
             <div className="card-heading">
               <div><h2>{details.title}</h2><p>{total} record{total === 1 ? "" : "s"} · values from the current database</p></div>
-              <span className="demo-badge">Demo environment</span>
+              <span className="demo-badge">Workspace records</span>
             </div>
-            {rows.length ? (
+            {rows.length && role === "PARTNER" && section === "products" ? (
+              <div className="product-catalog-grid">
+                {rows.map((row) => (
+                  <article className="product-catalog-card" key={row.id}>
+                    <div className="product-card-art">
+                      {row.imageUrl ? (
+                        <Image
+                          alt=""
+                          className="product-card-image"
+                          height={220}
+                          loading="lazy"
+                          unoptimized
+                          src={row.imageUrl}
+                          width={420}
+                        />
+                      ) : (
+                        <span aria-hidden="true">DS</span>
+                      )}
+                      <span className="product-category-chip">{row.category}</span>
+                    </div>
+                    <div className="product-card-content">
+                      <div>
+                        <h3>{row.primary}</h3>
+                        <p>{row.description || "Explore this partner offer and review its terms before sharing."}</p>
+                      </div>
+                      <div className="product-payout">
+                        <span>Partner payout</span>
+                        <strong>
+                          {row.commissionType === "PERCENTAGE"
+                            ? `${row.commissionAmount ?? "0"}%`
+                            : `₹${row.commissionAmount ?? "0.00"}`}
+                        </strong>
+                        {row.payoutExplanation ? <small>{row.payoutExplanation}</small> : null}
+                      </div>
+                      {row.termsAndConditions ? (
+                        <details className="product-terms">
+                          <summary>Terms and conditions</summary>
+                          <p>{row.termsAndConditions}</p>
+                        </details>
+                      ) : null}
+                      <ProductShareButton productId={row.id} productName={row.primary} />
+                    </div>
+                  </article>
+                ))}
+              </div>
+            ) : rows.length ? (
               <div className="workspace-table-wrap">
                 <table className="workspace-table">
                   <thead><tr><th>Record</th><th>Status</th><th>Created</th>{showActions ? <th>Actions</th> : null}</tr></thead>
@@ -1666,7 +1731,7 @@ function RecordActions({
         <form action={updateProduct} className="inline-edit-form">
           <input name="productId" type="hidden" value={row.id} />
           <label className="field-label">Name<input className="form-control compact-control" defaultValue={row.primary} maxLength={100} name="name" required /></label>
-          <label className="field-label">Category<input className="form-control compact-control" defaultValue={row.category} maxLength={80} name="category" required /></label>
+          <label className="field-label">Category<select className="form-control compact-control" defaultValue={getProductCategory(row.category ?? "") ?? ""} name="category" required><option value="">Choose category</option>{productCategories.map((item) => <option key={item} value={item}>{item}</option>)}</select></label>
           <label className="field-label">Commission (INR)<input className="form-control compact-control" defaultValue={row.commissionAmount} min="0" name="commissionAmount" required step="0.01" type="number" /></label>
           <label className="field-label">Commission type<select className="form-control compact-control" defaultValue={row.commissionType ?? "FIXED"} name="commissionType"><option value="FIXED">Fixed amount</option><option value="PERCENTAGE">Percentage</option></select></label>
           <label className="field-label">Description<input className="form-control compact-control" defaultValue={row.description} maxLength={500} name="description" /></label>

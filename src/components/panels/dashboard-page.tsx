@@ -27,10 +27,11 @@ export async function DashboardPage({ role }: { role: Role }) {
 async function renderDashboardPage({ role }: { role: Role }) {
   const user = await requireRole([role]);
   let title = "Workspace overview";
-  const description = "Current activity from records saved in the DigiSathi demo database.";
+  const description = "A live view of activity in your DigiSathi workspace.";
   let metrics: Metric[] = [];
   let activity: { id: string; title: string; detail: string; status: string }[] = [];
   let shortcuts: { label: string; href: string }[] = [];
+  let pipeline: { label: string; value: number }[] = [];
 
   if (role === "ADMIN") {
     const [
@@ -92,6 +93,12 @@ async function renderDashboardPage({ role }: { role: Role }) {
       { label: "Payment requested", value: currency(amountRequested), note: `${paymentRequests._count} open requests` },
       { label: "Paid", value: currency(amountPaid), note: "Confirmed payment records" },
     ];
+    pipeline = [
+      { label: "Pending review", value: pendingLeads },
+      { label: "Approved", value: approvedLeads },
+      { label: "Action required", value: actionRequiredLeads },
+      { label: "Rejected", value: rejectedLeads },
+    ];
     activity = recent.map((event) => ({
       id: event.id,
       title: `${event.action.replaceAll("_", " ")} · ${event.entity}`,
@@ -102,7 +109,7 @@ async function renderDashboardPage({ role }: { role: Role }) {
       { label: "Review lead pipeline", href: "/admin/leads" },
       { label: "Manage partners", href: "/admin/partners" },
       { label: "Review commissions", href: "/admin/commissions" },
-      { label: "Review demo payouts", href: "/admin/payouts" },
+      { label: "Review payout requests", href: "/admin/payouts" },
     ];
   } else if (role === "EMPLOYEE") {
     const now = new Date();
@@ -154,6 +161,13 @@ async function renderDashboardPage({ role }: { role: Role }) {
         note: "Most recent successful sign-in",
       },
     ];
+    pipeline = [
+      { label: "Raw", value: raw },
+      { label: "Pending", value: pending },
+      { label: "Approved", value: approved },
+      { label: "Action required", value: actionRequired },
+      { label: "Rejected", value: rejected },
+    ];
     activity = assignedLeads.map((lead) => ({
       id: lead.id,
       title: lead.customerLabel,
@@ -167,7 +181,16 @@ async function renderDashboardPage({ role }: { role: Role }) {
       { label: "View performance", href: "/employee/performance" },
     ];
   } else {
-    const [referrals, leads, approved, pending, payouts, recent] = await Promise.all([
+    const [
+      referrals,
+      leads,
+      approvedCommissions,
+      pendingCommissions,
+      payouts,
+      recent,
+      approvedLeads,
+      pendingLeads,
+    ] = await Promise.all([
       prisma.referral.count({ where: { partnerUserId: user.id } }),
       prisma.lead.count({ where: { partnerUserId: user.id } }),
       prisma.commission.aggregate({
@@ -185,14 +208,23 @@ async function renderDashboardPage({ role }: { role: Role }) {
         orderBy: { updatedAt: "desc" },
         include: { product: { select: { name: true } } },
       }),
+      prisma.lead.count({
+        where: { partnerUserId: user.id, status: { in: ["APPROVED", "PAID"] } },
+      }),
+      prisma.lead.count({ where: { partnerUserId: user.id, status: "PENDING" } }),
     ]);
     title = "Partner dashboard";
     metrics = [
       { label: "Referrals", value: String(referrals), note: "Submitted by you" },
       { label: "My leads", value: String(leads), note: "Only your records" },
-      { label: "Approved commissions", value: currency(approved._sum.amount), note: "Approved commission records" },
-      { label: "Pending commissions", value: currency(pending._sum.amount), note: "Awaiting review" },
-      { label: "Payout requests", value: String(payouts), note: "DEMO · no money moves" },
+      { label: "Approved commissions", value: currency(approvedCommissions._sum.amount), note: "Approved commission records" },
+      { label: "Pending commissions", value: currency(pendingCommissions._sum.amount), note: "Awaiting review" },
+      { label: "Payout requests", value: String(payouts), note: "Reviewed manually" },
+    ];
+    pipeline = [
+      { label: "Approved", value: approvedLeads },
+      { label: "Pending", value: pendingLeads },
+      { label: "In progress", value: Math.max(0, leads - approvedLeads - pendingLeads) },
     ];
     activity = recent.map((lead) => ({
       id: lead.id,
@@ -204,19 +236,19 @@ async function renderDashboardPage({ role }: { role: Role }) {
       { label: "Submit a referral", href: "/partner/referrals" },
       { label: "Browse products", href: "/partner/products" },
       { label: "View commissions", href: "/partner/commissions" },
-      { label: "Request demo payout", href: "/partner/payouts" },
+      { label: "Request a withdrawal", href: "/partner/payouts" },
     ];
   }
 
   return (
-    <>
+    <div className={`dashboard-view dashboard-${role.toLowerCase()}`}>
       <div className="page-heading">
         <div>
           <span className="eyebrow">{role.toLowerCase()} workspace</span>
           <h1>{title}</h1>
           <p>{description}</p>
         </div>
-        <span className="demo-badge">Demo platform · no real financial services</span>
+        <span className="demo-badge">Live workspace data</span>
       </div>
       <section aria-label="Database-driven statistics" className="metric-grid">
         {metrics.map((metric) => (
@@ -249,9 +281,31 @@ async function renderDashboardPage({ role }: { role: Role }) {
           <div className="quick-links">
             {shortcuts.map((shortcut) => <Link className="quick-link" href={shortcut.href} key={shortcut.href}>{shortcut.label}<span aria-hidden="true">→</span></Link>)}
           </div>
-          {role === "PARTNER" ? <p className="helper-text">DEMO ONLY: commission and payout records are illustrative platform transactions. No funds are transferred.</p> : null}
+          {role === "PARTNER" ? <p className="helper-text">Withdrawal requests are reviewed manually. Payments are not initiated by DigiSathi.</p> : null}
         </aside>
       </div>
-    </>
+      <section aria-labelledby="pipeline-title" className="content-card pipeline-card">
+        <div className="card-heading">
+          <div>
+            <h2 id="pipeline-title">Lead pipeline</h2>
+            <p>Current lead status distribution</p>
+          </div>
+          <Link className="small-button" href={`/${role.toLowerCase()}/leads`}>Open leads</Link>
+        </div>
+        <div className="pipeline-bars">
+          {pipeline.map((item) => {
+            const maximum = Math.max(1, ...pipeline.map((entry) => entry.value));
+            const percentage = Math.round((item.value / maximum) * 100);
+            return (
+              <div className="pipeline-row" key={item.label}>
+                <span>{item.label}</span>
+                <progress aria-label={`${item.label}: ${item.value}`} max="100" value={percentage} />
+                <strong>{item.value}</strong>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+    </div>
   );
 }

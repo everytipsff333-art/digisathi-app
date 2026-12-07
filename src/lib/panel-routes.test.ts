@@ -2,8 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   panelNavigation,
   panelSections,
-  employeeBottomNavigation,
-  partnerBottomNavigation,
+  mobilePanelNavigation,
 } from "./panel-routes";
 
 describe("role navigation routes", () => {
@@ -17,19 +16,13 @@ describe("role navigation routes", () => {
     }
   });
 
-  it("maps every Partner bottom-navigation link to a Partner route", () => {
-    for (const item of partnerBottomNavigation) {
-      const [root, section] = item.href.split("/").filter(Boolean);
-      expect(root).toBe("partner");
-      if (section) expect(panelSections.PARTNER).toContain(section);
-    }
-  });
-
-  it("maps every Employee bottom-navigation link to an Employee route", () => {
-    for (const item of employeeBottomNavigation) {
-      const [root, section] = item.href.split("/").filter(Boolean);
-      expect(root).toBe("employee");
-      if (section) expect(panelSections.EMPLOYEE).toContain(section);
+  it("maps each role's mobile navigation to the same role's valid routes", () => {
+    for (const [role, items] of Object.entries(mobilePanelNavigation)) {
+      for (const item of items) {
+        const [root, section] = item.href.split("/").filter(Boolean);
+        expect(root).toBe(role.toLowerCase());
+        if (section) expect(panelSections[role as keyof typeof panelSections]).toContain(section);
+      }
     }
   });
 });

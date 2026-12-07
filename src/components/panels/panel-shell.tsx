@@ -21,7 +21,7 @@ export async function PanelShell({ children, role, userName }: PanelShellProps) 
   const supportEmail = z.string().email().safeParse(supportSetting?.value);
 
   return (
-    <div className="panel-page">
+    <div className="panel-page" data-role={role.toLowerCase()}>
       <header className="topbar">
         <Link aria-label="DigiSathi home" className="brand-lockup" href="/">
           <span className="brand-mark" aria-hidden="true">
@@ -33,6 +33,7 @@ export async function PanelShell({ children, role, userName }: PanelShellProps) 
           </span>
         </Link>
         <div className="user-tools">
+          <span className="environment-badge">Preview · no automatic payouts</span>
           <div className="user-copy">
             <strong>{userName ?? "Demo user"}</strong>
             <span>Signed in as {title}</span>
@@ -42,17 +43,10 @@ export async function PanelShell({ children, role, userName }: PanelShellProps) 
       </header>
       <div className="workspace-frame">
         <PanelNavigation role={role} />
-        <div
-          className={
-            role === "EMPLOYEE"
-              ? "workspace-main employee-workspace-main"
-              : "workspace-main"
-          }
-        >
+        <div className="workspace-main">
           <main className="panel-content">{children}</main>
           <footer className="site-footer">
-            DigiSathi demo workspace · No live provider, commission, or payment
-            connections
+            DigiSathi preview · Provider applications and bank payments are not automated.
             {supportEmail.success ? (
               <> · <a href={`mailto:${supportEmail.data}`}>Contact support</a></>
             ) : null}

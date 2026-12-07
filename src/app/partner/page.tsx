@@ -3,17 +3,21 @@ import Link from "next/link";
 import { requireRole } from "@/lib/auth/permissions";
 import { prisma } from "@/lib/prisma";
 import { getWalletSummary } from "@/lib/wallet";
-import { partnerBottomNavigation } from "@/lib/panel-routes";
+import {
+  getProductCategory,
+  productCategories,
+  type ProductCategory,
+} from "@/lib/product-categories";
 
-const categories = [
-  { name: "Personal Loan", icon: "💳" },
-  { name: "Bank Accounts", icon: "🏦" },
-  { name: "Insurance", icon: "🛡️" },
-  { name: "Credit Cards", icon: "💎" },
-  { name: "Demat Accounts", icon: "📈" },
-  { name: "Investment", icon: "📊" },
-  { name: "Mutual Fund", icon: "🌱" },
-];
+const categorySymbols: Record<ProductCategory, string> = {
+  "Personal Loan": "₹",
+  "Bank Accounts": "▦",
+  Insurance: "◇",
+  "Credit Cards": "▣",
+  "Demat Accounts": "↗",
+  Investment: "⌁",
+  "Mutual Fund": "◉",
+};
 
 const money = (value: unknown) =>
   `₹${Number(value ?? 0).toLocaleString("en-IN", {
@@ -169,21 +173,19 @@ export default async function PartnerDashboard() {
         </div>
 
         <div className="partner-category-grid">
-          {categories.map((category) => {
-            const count = products.filter(
-              (product) =>
-                product.category.toLowerCase() ===
-                category.name.toLowerCase(),
+          {productCategories.map((name) => {
+            const count = products.filter((product) =>
+              getProductCategory(product.category) === name,
             ).length;
 
             return (
               <Link
-                href={`/partner/products?category=${encodeURIComponent(category.name)}`}
+                href={`/partner/products?category=${encodeURIComponent(name)}`}
                 className="partner-category"
-                key={category.name}
+                key={name}
               >
-                <span className="category-icon">{category.icon}</span>
-                <strong>{category.name}</strong>
+                <span aria-hidden="true" className="category-icon">{categorySymbols[name]}</span>
+                <strong>{name}</strong>
                 <small>{count} available</small>
                 <span className="category-arrow">→</span>
               </Link>
@@ -229,14 +231,6 @@ export default async function PartnerDashboard() {
             <p>Your customer referrals will appear here.</p>
           </div>
         )}
-      </section>
-
-      <section className="partner-bottom-nav">
-        {partnerBottomNavigation.map((item) => (
-          <Link href={item.href} key={item.href}>
-            {item.symbol}<span>{item.label}</span>
-          </Link>
-        ))}
       </section>
 
       <Link className="partner-footer" href="/partner/notifications">

@@ -34,6 +34,12 @@ export function decryptField(value: string | null | undefined) {
   ]).toString("utf8");
 }
 
+export function decryptStoredField(value: string | null | undefined) {
+  if (!value) return null;
+  const encryptedPattern = /^[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]+$/;
+  return encryptedPattern.test(value) ? decryptField(value) : value;
+}
+
 export function maskSensitiveValue(value: string | null | undefined) {
   if (!value) return "Not provided";
   return `••••${value.slice(-4)}`;

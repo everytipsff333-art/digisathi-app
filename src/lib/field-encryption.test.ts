@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { decryptField, encryptField, maskSensitiveValue } from "./field-encryption";
+import {
+  decryptField,
+  decryptStoredField,
+  encryptField,
+  maskSensitiveValue,
+} from "./field-encryption";
 
 const previousKey = process.env.FIELD_ENCRYPTION_KEY;
 
@@ -18,6 +23,13 @@ describe("sensitive field encryption", () => {
 
     expect(encrypted).not.toContain("ABCD1234EFGH5678");
     expect(decryptField(encrypted)).toBe("ABCD1234EFGH5678");
+  });
+
+  it("decrypts new encrypted text fields and preserves legacy plaintext rows", () => {
+    process.env.FIELD_ENCRYPTION_KEY = "a".repeat(64);
+    expect(decryptStoredField(encryptField("Customer Name"))).toBe("Customer Name");
+    expect(decryptStoredField("Legacy Customer")).toBe("Legacy Customer");
+    expect(decryptStoredField(null)).toBeNull();
   });
 
   it("requires a correctly sized encryption key", () => {

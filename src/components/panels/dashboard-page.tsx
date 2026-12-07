@@ -1,9 +1,13 @@
 import Link from "next/link";
 import { unstable_rethrow } from "next/navigation";
-import type { Role } from "@prisma/client";
+import { Prisma, type Role } from "@prisma/client";
 import { requireRole } from "@/lib/auth/permissions";
 import { prisma } from "@/lib/prisma";
 import { logServerError } from "@/lib/server-error";
+import {
+  getEmployeeFollowUpScope,
+  getEmployeeLeadScope,
+} from "@/lib/employee-scope";
 
 type Metric = { label: string; value: string; note: string };
 
@@ -29,38 +33,70 @@ async function renderDashboardPage({ role }: { role: Role }) {
   let shortcuts: { label: string; href: string }[] = [];
 
   if (role === "ADMIN") {
-    const [employees, partners, leads, completed, campaigns, commissions, payouts, recent] =
+    const [
+      employees,
+      activeEmployees,
+      partners,
+      verifiedPartners,
+      leads,
+      pendingLeads,
+      approvedLeads,
+      rejectedLeads,
+      actionRequiredLeads,
+      campaigns,
+      distributed,
+      paid,
+      paymentRequests,
+      recent,
+    ] =
       await Promise.all([
+        prisma.user.count({ where: { role: "EMPLOYEE" } }),
         prisma.user.count({ where: { role: "EMPLOYEE", status: "ACTIVE" } }),
-        prisma.user.count({ where: { role: "PARTNER", status: "ACTIVE" } }),
+        prisma.user.count({ where: { role: "PARTNER" } }),
+        prisma.partnerProfile.count({ where: { verificationStatus: "APPROVED" } }),
         prisma.lead.count(),
-        prisma.lead.count({ where: { status: "COMPLETED" } }),
+        prisma.lead.count({ where: { status: "PENDING" } }),
+        prisma.lead.count({ where: { status: "APPROVED" } }),
+        prisma.lead.count({ where: { status: "REJECTED" } }),
+        prisma.lead.count({ where: { status: "ACTION_REQUIRED" } }),
         prisma.campaign.count({ where: { status: "ACTIVE" } }),
-        prisma.commission.aggregate({ _sum: { amount: true }, _count: true }),
-        prisma.payoutRequest.aggregate({ _sum: { amount: true }, _count: true }),
-        prisma.lead.findMany({
+        prisma.walletTransaction.aggregate({
+          where: { type: "CREDIT" },
+          _sum: { amount: true },
+        }),
+        prisma.payoutPayment.aggregate({ _sum: { amount: true } }),
+        prisma.payoutRequest.aggregate({
+          where: { status: { in: ["PENDING", "APPROVED", "PARTIALLY_PAID"] } },
+          _sum: { amount: true, paidAmount: true },
+          _count: true,
+        }),
+        prisma.auditLog.findMany({
           take: 5,
-          orderBy: { updatedAt: "desc" },
-          include: {
-            partner: { select: { name: true } },
-            product: { select: { name: true } },
-          },
+          orderBy: { createdAt: "desc" },
+          include: { actor: { select: { name: true } } },
         }),
       ]);
     title = "Admin dashboard";
+    const amountDistributed = distributed._sum.amount ?? new Prisma.Decimal(0);
+    const amountPaid = paid._sum.amount ?? new Prisma.Decimal(0);
+    const amountRequested = (paymentRequests._sum.amount ?? new Prisma.Decimal(0))
+      .minus(paymentRequests._sum.paidAmount ?? new Prisma.Decimal(0));
+    const amountPayable = amountDistributed.minus(amountPaid);
     metrics = [
-      { label: "Active employees", value: String(employees), note: "Database accounts" },
-      { label: "Active partners", value: String(partners), note: "Database accounts" },
-      { label: "Leads", value: String(leads), note: `${completed} completed` },
+      { label: "Employees", value: String(employees), note: `${activeEmployees} active` },
+      { label: "Partners", value: String(partners), note: `${verifiedPartners} verified` },
+      { label: "Leads", value: String(leads), note: `${pendingLeads} pending · ${approvedLeads} approved · ${rejectedLeads} rejected · ${actionRequiredLeads} action required` },
       { label: "Active campaigns", value: String(campaigns), note: "Database campaigns" },
-      { label: "Commissions", value: String(commissions._count), note: `${currency(commissions._sum.amount)} configured · demo` },
-      { label: "Payout requests", value: String(payouts._count), note: `${currency(payouts._sum.amount)} requested · demo only` },
+      { label: "Distributed", value: currency(amountDistributed), note: "Wallet credit ledger" },
+      { label: "Payable", value: currency(amountPayable), note: "Distributed less actual payments" },
+      { label: "Payment requested", value: currency(amountRequested), note: `${paymentRequests._count} open requests` },
+      { label: "Paid", value: currency(amountPaid), note: "Confirmed payment records" },
     ];
-    activity = recent.map((lead) => ({
-      id: lead.id,
-      title: lead.customerLabel,
-      detail: `${lead.product.name} · Partner ${lead.partner.name}`,
-      status: lead.status,
+    activity = recent.map((event) => ({
+      id: event.id,
+      title: `${event.action.replaceAll("_", " ")} · ${event.entity}`,
+      detail: `${event.actor?.name ?? "System"} · ${new Intl.DateTimeFormat("en-IN", { dateStyle: "medium", timeStyle: "short" }).format(event.createdAt)}`,
+      status: event.action,
     }));
     shortcuts = [
       { label: "Review lead pipeline", href: "/admin/leads" },
@@ -69,13 +105,24 @@ async function renderDashboardPage({ role }: { role: Role }) {
       { label: "Review demo payouts", href: "/admin/payouts" },
     ];
   } else if (role === "EMPLOYEE") {
-    const [partners, leads, followUps, completed, assignedLeads] = await Promise.all([
+    const now = new Date();
+    const employeeLeadScope = getEmployeeLeadScope(user.id);
+    const [partners, leads, raw, pending, approved, rejected, actionRequired, followUps, completed, assignedLeads, employee] = await Promise.all([
       prisma.employeePartner.count({ where: { employeeUserId: user.id } }),
-      prisma.lead.count({ where: { assignedEmployeeId: user.id } }),
-      prisma.followUp.count({ where: { employeeId: user.id } }),
-      prisma.lead.count({ where: { assignedEmployeeId: user.id, status: "COMPLETED" } }),
+      prisma.lead.count({ where: employeeLeadScope }),
+      prisma.lead.count({ where: { ...employeeLeadScope, status: "RAW" } }),
+      prisma.lead.count({ where: { ...employeeLeadScope, status: "PENDING" } }),
+      prisma.lead.count({ where: { ...employeeLeadScope, status: "APPROVED" } }),
+      prisma.lead.count({ where: { ...employeeLeadScope, status: "REJECTED" } }),
+      prisma.lead.count({ where: { ...employeeLeadScope, status: "ACTION_REQUIRED" } }),
+      prisma.followUp.count({
+        where: { ...getEmployeeFollowUpScope(user.id), followUpAt: { gte: now } },
+      }),
+      prisma.lead.count({
+        where: { ...employeeLeadScope, status: { in: ["COMPLETED", "PAID"] } },
+      }),
       prisma.lead.findMany({
-        where: { assignedEmployeeId: user.id },
+        where: employeeLeadScope,
         take: 5,
         orderBy: { updatedAt: "desc" },
         include: {
@@ -83,13 +130,29 @@ async function renderDashboardPage({ role }: { role: Role }) {
           partner: { select: { name: true } },
         },
       }),
+      prisma.user.findUnique({
+        where: { id: user.id },
+        select: { lastLoginAt: true },
+      }),
     ]);
     title = "Employee dashboard";
     metrics = [
       { label: "Assigned partners", value: String(partners), note: "Current assignments" },
       { label: "Assigned leads", value: String(leads), note: "Only leads assigned to you" },
-      { label: "Follow-ups", value: String(followUps), note: "Recorded by you" },
-      { label: "Completed leads", value: String(completed), note: "Your assigned work" },
+      { label: "Raw leads", value: String(raw), note: "Awaiting initial review" },
+      { label: "Pending leads", value: String(pending), note: "Ready for review" },
+      { label: "Approved leads", value: String(approved), note: "Credit recorded atomically" },
+      { label: "Rejected leads", value: String(rejected), note: "Closed with a reason" },
+      { label: "Action required", value: String(actionRequired), note: "Waiting on Partner corrections" },
+      { label: "Follow-ups", value: String(followUps), note: "Scheduled from today onward" },
+      { label: "Completed leads", value: String(completed), note: "Paid or legacy completed status" },
+      {
+        label: "Last login",
+        value: employee?.lastLoginAt
+          ? new Intl.DateTimeFormat("en-IN", { dateStyle: "medium" }).format(employee.lastLoginAt)
+          : "Never",
+        note: "Most recent successful sign-in",
+      },
     ];
     activity = assignedLeads.map((lead) => ({
       id: lead.id,
@@ -127,7 +190,7 @@ async function renderDashboardPage({ role }: { role: Role }) {
     metrics = [
       { label: "Referrals", value: String(referrals), note: "Submitted by you" },
       { label: "My leads", value: String(leads), note: "Only your records" },
-      { label: "Approved commissions", value: currency(approved._sum.amount), note: "Demo-only balance" },
+      { label: "Approved commissions", value: currency(approved._sum.amount), note: "Approved commission records" },
       { label: "Pending commissions", value: currency(pending._sum.amount), note: "Awaiting review" },
       { label: "Payout requests", value: String(payouts), note: "DEMO · no money moves" },
     ];

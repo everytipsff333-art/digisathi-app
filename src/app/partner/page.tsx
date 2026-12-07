@@ -2,6 +2,8 @@
 import Link from "next/link";
 import { requireRole } from "@/lib/auth/permissions";
 import { prisma } from "@/lib/prisma";
+import { getWalletSummary } from "@/lib/wallet";
+import { partnerBottomNavigation } from "@/lib/panel-routes";
 
 const categories = [
   { name: "Personal Loan", icon: "💳" },
@@ -22,25 +24,33 @@ const money = (value: unknown) =>
 export default async function PartnerDashboard() {
   const user = await requireRole(["PARTNER"]);
 
-  const [profile, approved, pending, leads, products, notifications] =
+  const [
+    profile,
+    wallet,
+    leads,
+    totalLeads,
+    approvedLeads,
+    pendingLeads,
+    products,
+    unreadNotifications,
+    referrals,
+  ] =
     await Promise.all([
       prisma.partnerProfile.findUnique({
         where: { userId: user.id },
       }),
-      prisma.commission.aggregate({
-        where: { partnerUserId: user.id, status: "APPROVED" },
-        _sum: { amount: true },
-      }),
-      prisma.commission.aggregate({
-        where: { partnerUserId: user.id, status: "PENDING" },
-        _sum: { amount: true },
-      }),
+      getWalletSummary(prisma, user.id),
       prisma.lead.findMany({
         where: { partnerUserId: user.id },
         orderBy: { createdAt: "desc" },
         take: 5,
         include: { product: { select: { name: true } } },
       }),
+      prisma.lead.count({ where: { partnerUserId: user.id } }),
+      prisma.lead.count({
+        where: { partnerUserId: user.id, status: { in: ["APPROVED", "PAID"] } },
+      }),
+      prisma.lead.count({ where: { partnerUserId: user.id, status: "PENDING" } }),
       prisma.product.findMany({
         where: { active: true },
         orderBy: { name: "asc" },
@@ -53,11 +63,11 @@ export default async function PartnerDashboard() {
         },
       }),
       prisma.notification.count({
-        where: { userId: user.id },
+        where: { userId: user.id, readAt: null },
       }),
+      prisma.referral.count({ where: { partnerUserId: user.id } }),
     ]);
 
-  const balance = Number(approved._sum.amount ?? 0);
   const firstName = user.name?.trim().split(" ")[0] || "Partner";
 
   return (
@@ -66,7 +76,7 @@ export default async function PartnerDashboard() {
         <div>
           <span className="partner-eyebrow">DIGISATHI PARTNER</span>
           <h1>Welcome, {firstName}!</h1>
-          <p>Your business journey starts here.</p>
+          <p>Your business journey starts here. Track referrals, leads, and earnings in one place.</p>
         </div>
         <Link
           href="/partner/profile"
@@ -76,28 +86,54 @@ export default async function PartnerDashboard() {
           {user.name?.charAt(0)?.toUpperCase() || "P"}
         </Link>
       </header>
+      <p className="partner-verification">
+        Profile verification: <strong>{profile?.verificationStatus?.replaceAll("_", " ") ?? "NOT SUBMITTED"}</strong>
+        {profile?.verificationReason ? ` · ${profile.verificationReason}` : ""}
+      </p>
 
       <section className="partner-wallet">
         <div className="wallet-top">
           <div>
             <span className="wallet-label">AVAILABLE EARNINGS</span>
-            <h2>{money(balance)}</h2>
+            <h2>{money(wallet.available)}</h2>
           </div>
           <span className="wallet-symbol">₹</span>
         </div>
         <div className="wallet-bottom">
           <div>
             <span>Pending commission</span>
-            <strong>{money(pending._sum.amount)}</strong>
+            <strong>{money(wallet.pendingCommissions)}</strong>
+          </div>
+          <div>
+            <span>Total credited</span>
+            <strong>{money(wallet.credited)}</strong>
+          </div>
+          <div>
+            <span>Total withdrawn</span>
+            <strong>{money(wallet.debited)}</strong>
           </div>
           <Link href="/partner/payouts" className="wallet-withdraw">
             Withdraw balance →
           </Link>
         </div>
         <p className="wallet-note">
-          Earnings shown from approved commission records. Payouts are manually
-          reviewed by the DigiSathi admin.
+          Balance is based on wallet credits and debits, less open withdrawal
+          reservations. Payments are recorded manually by an Admin.
         </p>
+      </section>
+
+      <section aria-label="Referral performance" className="metric-grid">
+        {[
+          { label: "Total referrals", value: referrals },
+          { label: "Total leads", value: totalLeads },
+          { label: "Approved leads", value: approvedLeads },
+          { label: "Pending leads", value: pendingLeads },
+        ].map((metric) => (
+          <article className="metric-card" key={metric.label}>
+            <span className="metric-label">{metric.label}</span>
+            <strong className="metric-value">{metric.value}</strong>
+          </article>
+        ))}
       </section>
 
       <div className="partner-shortcuts">
@@ -196,16 +232,17 @@ export default async function PartnerDashboard() {
       </section>
 
       <section className="partner-bottom-nav">
-        <Link href="/partner">⌂<span>Home</span></Link>
-        <Link href="/partner/leads">▤<span>Leads</span></Link>
-        <Link href="/partner/referrals">↗<span>Referral</span></Link>
-        <Link href="/partner/team">♧<span>My Team</span></Link>
+        {partnerBottomNavigation.map((item) => (
+          <Link href={item.href} key={item.href}>
+            {item.symbol}<span>{item.label}</span>
+          </Link>
+        ))}
       </section>
 
-      <p className="partner-footer">
+      <Link className="partner-footer" href="/partner/notifications">
         DigiSathi · Partner Workspace
-        {notifications > 0 ? ` · ${notifications} notifications` : ""}
-      </p>
+        {unreadNotifications > 0 ? ` · ${unreadNotifications} unread notifications` : " · Notifications"}
+      </Link>
     </div>
   );
 }

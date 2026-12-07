@@ -8,9 +8,19 @@ import { redirect } from "next/navigation";
 import { z } from "zod";
 import { prisma } from "@/lib/prisma";
 import { requireRole } from "@/lib/auth/permissions";
-import { shouldCreateDemoCommission } from "@/lib/commission";
-import { canEmployeeUpdateLeadStatus } from "@/lib/workflows";
-import { encryptField } from "@/lib/field-encryption";
+import {
+  canEmployeeUpdateLeadStatus,
+  getLeadCreditDecision,
+} from "@/lib/workflows";
+import { getEmployeeLeadScope } from "@/lib/employee-scope";
+import { parseIndiaDateTimeLocal } from "@/lib/employee-workflows";
+import { decryptField, encryptField } from "@/lib/field-encryption";
+import {
+  allocatePaymentAcrossCommissions,
+  getWalletSummary,
+  isSamePayoutRequest,
+  isWithdrawalAmountAllowed,
+} from "@/lib/wallet";
 
 const employeePath = "/employee";
 const partnerPath = "/partner";
@@ -195,8 +205,60 @@ export async function unassignPartner(formData: FormData) {
       where: { employeeUserId, partnerUserId },
     });
     if (!result.count) fail(`${adminPath}/partners`, "Partner assignment not found.");
-    await writeAudit(tx, actor.id, "UNASSIGN", "EmployeePartner", `${employeeUserId}:${partnerUserId}`);
+    const remainingAssignment = await tx.employeePartner.findFirst({
+      where: { partnerUserId, employee: { status: "ACTIVE" } },
+      orderBy: { assignedAt: "asc" },
+      select: { employeeUserId: true },
+    });
+    const openStatuses = [
+      "RAW",
+      "NEW",
+      "ASSIGNED",
+      "CONTACTED",
+      "IN_PROGRESS",
+      "PENDING",
+      "ACTION_REQUIRED",
+    ] as const;
+    if (remainingAssignment) {
+      await tx.lead.updateMany({
+        where: {
+          partnerUserId,
+          assignedEmployeeId: employeeUserId,
+          status: { in: [...openStatuses] },
+        },
+        data: { assignedEmployeeId: remainingAssignment.employeeUserId },
+      });
+      await tx.notification.create({
+        data: {
+          userId: remainingAssignment.employeeUserId,
+          title: "Partner leads reassigned",
+          message: "Open leads from an assigned Partner are now in your queue.",
+        },
+      });
+    } else {
+      await tx.lead.updateMany({
+        where: {
+          partnerUserId,
+          assignedEmployeeId: employeeUserId,
+          status: { in: openStatuses.filter((status) => status !== "ASSIGNED") },
+        },
+        data: { assignedEmployeeId: null },
+      });
+      await tx.lead.updateMany({
+        where: {
+          partnerUserId,
+          assignedEmployeeId: employeeUserId,
+          status: "ASSIGNED",
+        },
+        data: { assignedEmployeeId: null, status: "NEW" },
+      });
+    }
+    await writeAudit(tx, actor.id, "UNASSIGN", "EmployeePartner", `${employeeUserId}:${partnerUserId}`, {
+      reassignedTo: remainingAssignment?.employeeUserId ?? null,
+    });
   });
+  revalidatePath(`${employeePath}/partners`);
+  revalidatePath(`${employeePath}/leads`);
   finish(`${adminPath}/partners`, "Partner assignment removed.");
 }
 
@@ -204,7 +266,10 @@ const productSchema = z.object({
   name: z.string().trim().min(2).max(100),
   category: z.string().trim().min(2).max(80),
   description: z.string().trim().max(500),
-  imageUrl: z.union([z.literal(""), z.string().url().max(2048)]).transform((value) => value || null),
+  imageUrl: z.union([
+    z.literal(""),
+    z.string().url().max(2048).refine((value) => new URL(value).protocol === "https:"),
+  ]).transform((value) => value || null),
   termsAndConditions: z.string().trim().max(10000),
   payoutExplanation: z.string().trim().max(2000),
   commissionType: z.enum(["FIXED", "PERCENTAGE"]),
@@ -213,6 +278,17 @@ const productSchema = z.object({
     .regex(/^\d{1,7}(\.\d{1,2})?$/)
     .transform((value) => new Prisma.Decimal(value))
     .refine((value) => value.lte(1000000)),
+}).superRefine((product, context) => {
+  if (
+    product.commissionType === "PERCENTAGE" &&
+    product.commissionAmount.greaterThan(100)
+  ) {
+    context.addIssue({
+      code: "custom",
+      path: ["commissionAmount"],
+      message: "Percentage commissions cannot exceed 100.",
+    });
+  }
 });
 
 export async function createProduct(formData: FormData) {
@@ -381,13 +457,30 @@ export async function assignPartner(formData: FormData) {
       update: {},
       create: { employeeUserId, partnerUserId },
     });
+    const openStatuses = [
+      "RAW",
+      "NEW",
+      "ASSIGNED",
+      "CONTACTED",
+      "IN_PROGRESS",
+      "PENDING",
+      "ACTION_REQUIRED",
+    ] as const;
     const assignedLeads = await tx.lead.updateMany({
       where: {
         partnerUserId,
         assignedEmployeeId: null,
-        status: "NEW",
+        status: { in: [...openStatuses] },
       },
-      data: { assignedEmployeeId: employeeUserId, status: "ASSIGNED" },
+      data: { assignedEmployeeId: employeeUserId },
+    });
+    await tx.lead.updateMany({
+      where: {
+        partnerUserId,
+        assignedEmployeeId: employeeUserId,
+        status: { in: ["RAW", "NEW"] },
+      },
+      data: { status: "ASSIGNED" },
     });
     if (assignedLeads.count) {
       await tx.notification.create({
@@ -454,11 +547,11 @@ export async function submitReferral(formData: FormData) {
         assignedEmployeeId: assignment?.employeeUserId,
         productId: product.id,
         customerLabel: leadCode,
-        customerName: parsed.data.customerName,
+        customerName: encryptField(parsed.data.customerName),
         customerPhoneEncrypted: encryptField(parsed.data.customerPhone),
-        customerState: parsed.data.customerState,
-        customerDistrict: parsed.data.customerDistrict,
-        customerPinCode: parsed.data.customerPinCode,
+        customerState: encryptField(parsed.data.customerState),
+        customerDistrict: encryptField(parsed.data.customerDistrict),
+        customerPinCode: encryptField(parsed.data.customerPinCode),
         productNameSnapshot: product.name,
         productCategorySnapshot: product.category,
         commissionTypeSnapshot: product.commissionType,
@@ -467,7 +560,11 @@ export async function submitReferral(formData: FormData) {
       },
     });
     await tx.referral.create({
-      data: { leadId, partnerUserId: partner.id },
+      data: { leadId, partnerUserId: partner.id, consentedAt: new Date() },
+    });
+    await writeAudit(tx, partner.id, "CREATE_REFERRAL", "Lead", leadId, {
+      productId: product.id,
+      leadCode,
     });
     if (assignment) {
       await tx.notification.create({
@@ -485,7 +582,7 @@ export async function submitReferral(formData: FormData) {
   redirect(`${partnerPath}/referrals?notice=Referral%20submitted.`);
 }
 
-const leadStatuses = ["NEW", "ASSIGNED", "CONTACTED", "IN_PROGRESS", "APPROVED", "REJECTED", "COMPLETED"] as const;
+const leadStatuses = ["RAW", "PENDING", "CONTACTED", "IN_PROGRESS"] as const;
 
 export async function setLeadStatus(formData: FormData) {
   const actor = await requireRole(["ADMIN", "EMPLOYEE"]);
@@ -495,15 +592,35 @@ export async function setLeadStatus(formData: FormData) {
     fail(actor.role === "ADMIN" ? `${adminPath}/leads` : `${employeePath}/leads`, "Choose a valid lead status.");
   }
   const isAdmin = actor.role === "ADMIN";
+  const allowedStatuses = isAdmin
+    ? leadStatuses
+    : (["CONTACTED", "IN_PROGRESS"] as const);
+  if (!allowedStatuses.some((allowedStatus) => allowedStatus === status)) {
+    fail(
+      isAdmin ? `${adminPath}/leads` : `${employeePath}/leads`,
+      "Approval, rejection, and payment must use their dedicated review workflows.",
+    );
+  }
   const lead = await prisma.lead.findFirst({
     where: {
       id: leadId,
-      ...(isAdmin ? {} : { assignedEmployeeId: actor.id }),
+      ...(isAdmin ? {} : getEmployeeLeadScope(actor.id)),
     },
-    include: { product: true },
   });
   if (!lead) fail(isAdmin ? `${adminPath}/leads` : `${employeePath}/leads`, "Lead not found or not assigned to you.");
-  if (!isAdmin && !canEmployeeUpdateLeadStatus(lead.status, status)) {
+  if (
+    isAdmin &&
+    ["APPROVED", "REJECTED", "COMPLETED", "PAID"].includes(lead.status)
+  ) {
+    fail(`${adminPath}/leads`, "Final lead decisions cannot be changed through this workflow.");
+  }
+  if (
+    !isAdmin &&
+    !canEmployeeUpdateLeadStatus(
+      lead.status,
+      status as "CONTACTED" | "IN_PROGRESS",
+    )
+  ) {
     fail(`${employeePath}/leads`, "Employees can move assigned leads only to Contacted or In Progress.");
   }
 
@@ -512,26 +629,15 @@ export async function setLeadStatus(formData: FormData) {
       where: {
         id: lead.id,
         status: lead.status,
-        ...(isAdmin ? {} : { assignedEmployeeId: actor.id }),
+        ...(isAdmin ? {} : getEmployeeLeadScope(actor.id)),
       },
       data: { status: status as (typeof leadStatuses)[number] },
     });
     if (!updated.count) fail(isAdmin ? `${adminPath}/leads` : `${employeePath}/leads`, "The lead changed while you were updating it. Refresh and retry.");
-    if (isAdmin && shouldCreateDemoCommission(status, lead.product.commissionAmount)) {
-      await tx.commission.upsert({
-        where: { leadId: lead.id },
-        update: {},
-        create: {
-          leadId: lead.id,
-          partnerUserId: lead.partnerUserId,
-          productId: lead.productId,
-          amount: lead.product.commissionAmount,
-        },
-      });
-    }
-    if (isAdmin) {
-      await writeAudit(tx, actor.id, "UPDATE_STATUS", "Lead", lead.id, { status });
-    }
+    await writeAudit(tx, actor.id, "LEAD_STATUS_CHANGED", "Lead", lead.id, {
+      from: lead.status,
+      to: status,
+    });
   });
   revalidatePath(`${adminPath}/leads`);
   revalidatePath(`${employeePath}/leads`);
@@ -539,14 +645,13 @@ export async function setLeadStatus(formData: FormData) {
   redirect(`${isAdmin ? `${adminPath}/leads` : `${employeePath}/leads`}?notice=Lead%20status%20updated.`);
 }
 
-const approvedAmountSchema = z.string().regex(/^\d{1,7}(\.\d{1,2})?$/);
-
 export async function reviewEmployeeLead(formData: FormData) {
   const employee = await requireRole(["EMPLOYEE"]);
   const leadId = formString(formData, "leadId");
   const status = formString(formData, "status");
   const reason = formString(formData, "reason").slice(0, 500);
   const amountText = formString(formData, "amount");
+  const skipBalance = formData.get("skipBalance") === "on";
   const path = `${employeePath}/leads`;
 
   if (!["PENDING", "APPROVED", "REJECTED", "ACTION_REQUIRED"].includes(status)) {
@@ -555,26 +660,32 @@ export async function reviewEmployeeLead(formData: FormData) {
   if ((status === "REJECTED" || status === "ACTION_REQUIRED") && reason.length < 5) {
     fail(path, "Provide a clear reason of at least five characters.");
   }
-  if (status === "APPROVED" && !approvedAmountSchema.safeParse(amountText).success) {
-    fail(path, "Enter a valid approved commission amount.");
+  const creditDecision = getLeadCreditDecision(status, amountText, skipBalance);
+  if (!creditDecision.valid) {
+    fail(
+      path,
+      status === "APPROVED"
+        ? "Enter a positive approved commission amount up to ₹1,000,000."
+        : status === "ACTION_REQUIRED"
+          ? "Enter a positive credit amount or explicitly choose Skip Balance."
+          : "The credit amount is invalid.",
+    );
   }
-  const amount = status === "APPROVED" ? new Prisma.Decimal(amountText) : null;
-  if (amount?.lte(0) || amount?.gt(1000000)) {
-    fail(path, "The approved amount must be greater than zero and no more than ₹1,000,000.");
-  }
+  const amount = status === "APPROVED" ? creditDecision.amount : null;
+  const optionalAmount =
+    status === "ACTION_REQUIRED" ? creditDecision.amount : null;
 
   try {
     await prisma.$transaction(async (tx) => {
       const lead = await tx.lead.findFirst({
-        where: { id: leadId, assignedEmployeeId: employee.id },
+        where: { id: leadId, ...getEmployeeLeadScope(employee.id) },
         select: {
           id: true,
           leadCode: true,
           status: true,
+          updatedAt: true,
           partnerUserId: true,
           productId: true,
-          productNameSnapshot: true,
-          product: { select: { name: true } },
         },
       });
       if (!lead) fail(path, "Lead not found or not assigned to you.");
@@ -589,7 +700,11 @@ export async function reviewEmployeeLead(formData: FormData) {
       }
 
       const changed = await tx.lead.updateMany({
-        where: { id: lead.id, assignedEmployeeId: employee.id, status: lead.status },
+        where: {
+          id: lead.id,
+          ...getEmployeeLeadScope(employee.id),
+          status: lead.status,
+        },
         data: {
           status: status as "PENDING" | "APPROVED" | "REJECTED" | "ACTION_REQUIRED",
           statusReason: status === "REJECTED" || status === "ACTION_REQUIRED" ? reason : null,
@@ -626,11 +741,35 @@ export async function reviewEmployeeLead(formData: FormData) {
           },
         });
       } else if (status === "REJECTED" || status === "ACTION_REQUIRED") {
+        if (status === "ACTION_REQUIRED" && optionalAmount) {
+          await tx.commission.create({
+            data: {
+              leadId: lead.id,
+              partnerUserId: lead.partnerUserId,
+              productId: lead.productId,
+              amount: optionalAmount,
+              status: "APPROVED",
+            },
+          });
+          await tx.walletTransaction.create({
+            data: {
+              partnerUserId: lead.partnerUserId,
+              type: "CREDIT",
+              amount: optionalAmount,
+              leadId: lead.id,
+              actorId: employee.id,
+              idempotencyKey: `action-required:${lead.id}:${randomBytes(16).toString("hex")}`,
+              description: `Action Required credit for ${lead.leadCode ?? lead.id}`,
+            },
+          });
+        }
         await tx.notification.create({
           data: {
             userId: lead.partnerUserId,
             title: status === "REJECTED" ? "Lead rejected" : "Lead needs your attention",
-            message: `Lead ${lead.leadCode ?? lead.id}: ${reason}`,
+            message: status === "REJECTED"
+              ? `Lead ${lead.leadCode ?? lead.id}: ${reason}`
+              : `Lead ${lead.leadCode ?? lead.id}: ${reason}${optionalAmount ? ` A credit of ₹${optionalAmount.toFixed(2)} was added to your wallet.` : " No wallet credit was made."}`,
           },
         });
       }
@@ -639,7 +778,12 @@ export async function reviewEmployeeLead(formData: FormData) {
         from: lead.status,
         to: status,
         ...(status === "APPROVED" && amount ? { approvedAmount: amount.toFixed(2) } : {}),
-        ...(status === "REJECTED" || status === "ACTION_REQUIRED" ? { reason } : {}),
+        ...(status === "ACTION_REQUIRED"
+          ? {
+              creditOption: optionalAmount ? "CREDITED" : "SKIPPED",
+              ...(optionalAmount ? { creditedAmount: optionalAmount.toFixed(2) } : {}),
+            }
+          : {}),
       });
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   } catch (error) {
@@ -671,9 +815,12 @@ export async function assignLead(formData: FormData) {
   if (!employee) fail(`${adminPath}/leads`, "Choose an active employee.");
   const lead = await prisma.lead.findUnique({
     where: { id: leadId },
-    select: { id: true, partnerUserId: true },
+    select: { id: true, partnerUserId: true, status: true },
   });
   if (!lead) fail(`${adminPath}/leads`, "Lead not found.");
+  if (!["RAW", "NEW", "ASSIGNED", "CONTACTED", "IN_PROGRESS", "PENDING", "ACTION_REQUIRED"].includes(lead.status)) {
+    fail(`${adminPath}/leads`, "Only open leads can be assigned.");
+  }
   await prisma.$transaction(async (tx) => {
     await tx.employeePartner.upsert({
       where: {
@@ -686,42 +833,62 @@ export async function assignLead(formData: FormData) {
       create: { employeeUserId, partnerUserId: lead.partnerUserId },
     });
     const result = await tx.lead.updateMany({
-      where: { id: leadId },
-      data: { assignedEmployeeId: employee.id, status: "ASSIGNED" },
+      where: { id: leadId, status: lead.status },
+      data: {
+        assignedEmployeeId: employee.id,
+        ...(lead.status === "RAW" || lead.status === "NEW" ? { status: "ASSIGNED" } : {}),
+      },
     });
-    if (!result.count) fail(`${adminPath}/leads`, "Lead not found.");
+    if (!result.count) fail(`${adminPath}/leads`, "The lead changed while being assigned. Refresh and retry.");
     await tx.notification.create({
       data: { userId: employee.id, title: "Lead assigned", message: "A lead has been assigned to your queue." },
     });
-    await writeAudit(tx, actor.id, "ASSIGN", "Lead", leadId, { employeeUserId });
+    await writeAudit(tx, actor.id, "ASSIGN", "Lead", leadId, {
+      employeeUserId,
+      from: lead.status,
+      to: lead.status === "RAW" || lead.status === "NEW" ? "ASSIGNED" : lead.status,
+    });
   });
   revalidatePath(`${adminPath}/leads`);
   revalidatePath(`${employeePath}/leads`);
   redirect(`${adminPath}/leads?notice=Lead%20assigned.`);
 }
 
-const followUpOutcomes = ["No answer", "Callback requested", "Information shared", "Needs review"] as const;
-
 export async function recordFollowUp(formData: FormData) {
   const employee = await requireRole(["EMPLOYEE"]);
   const leadId = formString(formData, "leadId");
-  const outcome = formString(formData, "outcome");
-  if (!followUpOutcomes.includes(outcome as (typeof followUpOutcomes)[number])) {
-    fail(`${employeePath}/followups`, "Choose a valid follow-up outcome.");
+  const note = formString(formData, "note").slice(0, 1000);
+  const followUpDateText = formString(formData, "followUpAt");
+  const followUpAt = followUpDateText
+    ? parseIndiaDateTimeLocal(followUpDateText)
+    : new Date();
+  if (note.length < 3) {
+    fail(`${employeePath}/followups`, "Enter follow-up notes of at least three characters.");
   }
-  const lead = await prisma.lead.findFirst({
-    where: { id: leadId, assignedEmployeeId: employee.id },
-    select: { id: true, status: true },
-  });
-  if (!lead) fail(`${employeePath}/followups`, "Lead not found or not assigned to you.");
+  if (!followUpAt || Number.isNaN(followUpAt.getTime())) {
+    fail(`${employeePath}/followups`, "Choose a valid follow-up date.");
+  }
   await prisma.$transaction(async (tx) => {
+    const lead = await tx.lead.findFirst({
+      where: { id: leadId, ...getEmployeeLeadScope(employee.id) },
+      select: { id: true, status: true },
+    });
+    if (!lead) fail(`${employeePath}/followups`, "Lead not found or not assigned to you.");
     await tx.followUp.create({
-      data: { leadId: lead.id, employeeId: employee.id, note: outcome },
+      data: { leadId: lead.id, employeeId: employee.id, note, followUpAt },
     });
     if (lead.status === "NEW" || lead.status === "ASSIGNED") {
-      await tx.lead.update({ where: { id: lead.id }, data: { status: "CONTACTED" } });
+      const updated = await tx.lead.updateMany({
+        where: {
+          id: lead.id,
+          ...getEmployeeLeadScope(employee.id),
+          status: lead.status,
+        },
+        data: { status: "CONTACTED" },
+      });
+      if (!updated.count) fail(`${employeePath}/followups`, "Lead assignment changed. Refresh and retry.");
     }
-  });
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
   revalidatePath(`${employeePath}/followups`);
   revalidatePath(`${employeePath}/leads`);
   redirect(`${employeePath}/followups?notice=Follow-up%20recorded.`);
@@ -756,23 +923,12 @@ export async function reviewCommission(formData: FormData) {
 }
 
 async function getWalletBalance(tx: Prisma.TransactionClient, partnerUserId: string) {
-  const [credits, debits] = await Promise.all([
-    tx.walletTransaction.aggregate({
-      where: { partnerUserId, type: "CREDIT" },
-      _sum: { amount: true },
-    }),
-    tx.walletTransaction.aggregate({
-      where: { partnerUserId, type: "DEBIT" },
-      _sum: { amount: true },
-    }),
-  ]);
-  return (credits._sum.amount ?? new Prisma.Decimal(0)).minus(
-    debits._sum.amount ?? new Prisma.Decimal(0),
-  );
+  return (await getWalletSummary(tx, partnerUserId)).balance;
 }
 
 const payoutRequestSchema = z.object({
   amount: z.string().regex(/^\d{1,10}(\.\d{1,2})?$/),
+  idempotencyKey: z.string().regex(/^[a-f0-9]{32}$/),
   method: z.enum(["UPI", "BANK"]),
   upiId: z.string().trim().max(120),
   accountHolderName: z.string().trim().max(120),
@@ -786,6 +942,7 @@ export async function requestPayout(formData: FormData) {
   const partner = await requireRole(["PARTNER"]);
   const parsed = payoutRequestSchema.safeParse({
     amount: formString(formData, "amount"),
+    idempotencyKey: formString(formData, "idempotencyKey"),
     method: formString(formData, "method"),
     upiId: formString(formData, "upiId"),
     accountHolderName: formString(formData, "accountHolderName"),
@@ -809,22 +966,58 @@ export async function requestPayout(formData: FormData) {
   try {
     await prisma.$transaction(
       async (tx) => {
-        const balance = await getWalletBalance(tx, partner.id);
-        const existingPayouts = await tx.payoutRequest.findMany({
-          where: { partnerUserId: partner.id, status: { in: ["PENDING", "APPROVED", "PARTIALLY_PAID"] } },
-          select: { amount: true, paidAmount: true },
+        const existingRequest = await tx.payoutRequest.findUnique({
+          where: { idempotencyKey: parsed.data.idempotencyKey },
+          select: {
+            id: true,
+            partnerUserId: true,
+            amount: true,
+            method: true,
+            upiIdEncrypted: true,
+            accountHolderName: true,
+            bankName: true,
+            accountNumberEncrypted: true,
+            ifscCode: true,
+          },
         });
-        const reserved = existingPayouts.reduce(
-          (sum, payout) => sum.plus(payout.amount.minus(payout.paidAmount)),
-          new Prisma.Decimal(0),
-        );
-        if (requestedAmount.greaterThan(balance.minus(reserved))) {
+        if (existingRequest) {
+          if (existingRequest.partnerUserId !== partner.id) {
+            fail(`${partnerPath}/payouts`, "This request token has already been used.");
+          }
+          const sameRequest = isSamePayoutRequest(
+            {
+              amount: existingRequest.amount,
+              method: existingRequest.method,
+              upiId: decryptField(existingRequest.upiIdEncrypted),
+              accountHolderName: existingRequest.accountHolderName,
+              bankName: existingRequest.bankName,
+              accountNumber: decryptField(existingRequest.accountNumberEncrypted),
+              ifscCode: existingRequest.ifscCode,
+            },
+            {
+              amount: requestedAmount,
+              method: parsed.data.method,
+              upiId: parsed.data.method === "UPI" ? parsed.data.upiId : null,
+              accountHolderName: parsed.data.method === "BANK" ? parsed.data.accountHolderName : null,
+              bankName: parsed.data.method === "BANK" ? parsed.data.bankName : null,
+              accountNumber: parsed.data.method === "BANK" ? parsed.data.accountNumber : null,
+              ifscCode: parsed.data.method === "BANK" ? parsed.data.ifscCode : null,
+            },
+          );
+          if (!sameRequest) {
+            fail(`${partnerPath}/payouts`, "This request token has already been used for different details.");
+          }
+          return;
+        }
+        const { available } = await getWalletSummary(tx, partner.id);
+        if (!isWithdrawalAmountAllowed(requestedAmount, available)) {
           fail(`${partnerPath}/payouts`, "The request exceeds your available wallet balance after pending requests.");
         }
         const payout = await tx.payoutRequest.create({
           data: {
             partnerUserId: partner.id,
             amount: requestedAmount,
+            idempotencyKey: parsed.data.idempotencyKey,
             method: parsed.data.method,
             upiIdEncrypted: parsed.data.method === "UPI" ? encryptField(parsed.data.upiId) : null,
             accountHolderName: parsed.data.method === "BANK" ? parsed.data.accountHolderName : null,
@@ -857,6 +1050,9 @@ export async function requestPayout(formData: FormData) {
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2034") {
       fail(`${partnerPath}/payouts`, "Your balance changed while submitting. Refresh and try again.");
+    }
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+      fail(`${partnerPath}/payouts`, "This withdrawal request was already submitted.");
     }
     throw error;
   }
@@ -925,11 +1121,15 @@ export async function confirmPayoutPayment(formData: FormData) {
     await prisma.$transaction(async (tx) => {
       const previousPayment = await tx.payoutPayment.findUnique({
         where: { idempotencyKey: parsed.data.idempotencyKey },
-        select: { payoutRequestId: true },
+        select: { payoutRequestId: true, amount: true, reference: true },
       });
       if (previousPayment) {
-        if (previousPayment.payoutRequestId !== parsed.data.payoutId) {
-          fail(path, "This confirmation token was already used for a different request.");
+        if (
+          previousPayment.payoutRequestId !== parsed.data.payoutId ||
+          !previousPayment.amount.equals(paymentAmount) ||
+          previousPayment.reference !== (parsed.data.reference || null)
+        ) {
+          fail(path, "This confirmation token was already used for a different payment.");
         }
         return;
       }
@@ -952,8 +1152,20 @@ export async function confirmPayoutPayment(formData: FormData) {
         fail(path, "The confirmed amount cannot exceed the remaining requested amount.");
       }
       const balance = await getWalletBalance(tx, payout.partnerUserId);
-      if (paymentAmount.greaterThan(balance)) {
-        fail(path, "The confirmed amount exceeds the partner's available wallet balance.");
+      const otherRequests = await tx.payoutRequest.findMany({
+        where: {
+          partnerUserId: payout.partnerUserId,
+          id: { not: payout.id },
+          status: { in: ["PENDING", "APPROVED", "PARTIALLY_PAID"] },
+        },
+        select: { amount: true, paidAmount: true },
+      });
+      const otherReservations = otherRequests.reduce(
+        (sum, request) => sum.plus(request.amount.minus(request.paidAmount)),
+        new Prisma.Decimal(0),
+      );
+      if (paymentAmount.greaterThan(balance.minus(otherReservations))) {
+        fail(path, "The confirmed payment would overdraw the wallet or a reserved request.");
       }
 
       const commissions = await tx.commission.findMany({
@@ -961,16 +1173,26 @@ export async function confirmPayoutPayment(formData: FormData) {
         include: { payoutAllocations: { select: { amount: true } } },
         orderBy: [{ createdAt: "asc" }, { id: "asc" }],
       });
-      let allocationRemaining = paymentAmount;
       const eligible = commissions.map((commission) => ({
         commission,
-        remaining: commission.amount.minus(
-          commission.payoutAllocations.reduce(
-            (total, allocation) => total.plus(allocation.amount),
-            new Prisma.Decimal(0),
-          ),
+        allocated: commission.payoutAllocations.reduce(
+          (total, allocation) => total.plus(allocation.amount),
+          new Prisma.Decimal(0),
         ),
       }));
+      const allocationPlan = allocatePaymentAcrossCommissions(
+        paymentAmount,
+        eligible.map(({ commission, allocated }) => ({
+          commissionId: commission.id,
+          leadId: commission.leadId,
+          amount: commission.amount,
+          allocated,
+        })),
+      );
+      if (allocationPlan.unallocated.greaterThan(0)) {
+        fail(path, "The wallet ledger does not reconcile with approved commissions; no payment was recorded.");
+      }
+
       const payment = await tx.payoutPayment.create({
         data: {
           payoutRequestId: payout.id,
@@ -981,31 +1203,46 @@ export async function confirmPayoutPayment(formData: FormData) {
         },
       });
 
-      for (const item of eligible) {
-        if (!allocationRemaining.greaterThan(0)) break;
-        if (!item.remaining.greaterThan(0)) continue;
-        const allocationAmount = Prisma.Decimal.min(item.remaining, allocationRemaining);
+      for (const allocation of allocationPlan.allocations) {
         await tx.payoutAllocation.create({
           data: {
             payoutPaymentId: payment.id,
-            commissionId: item.commission.id,
-            amount: allocationAmount,
+            commissionId: allocation.commissionId,
+            amount: allocation.amount,
           },
         });
-        allocationRemaining = allocationRemaining.minus(allocationAmount);
-        if (allocationAmount.equals(item.remaining)) {
-          await tx.commission.update({
-            where: { id: item.commission.id },
-            data: { status: "PAID" },
-          });
-          await tx.lead.update({
-            where: { id: item.commission.leadId },
-            data: { status: "PAID" },
-          });
+        const commission = eligible.find(
+          ({ commission: item }) => item.id === allocation.commissionId,
+        )?.commission;
+        if (!commission) {
+          throw new Error("Payment allocation referenced a commission that was not loaded.");
         }
-      }
-      if (allocationRemaining.greaterThan(0)) {
-        fail(path, "The wallet ledger does not reconcile with approved commissions; no payment was recorded.");
+        const previouslyAllocated = commission.payoutAllocations.reduce(
+          (total, entry) => total.plus(entry.amount),
+          new Prisma.Decimal(0),
+        );
+        const remainingCommission = commission.amount.minus(previouslyAllocated);
+        if (allocation.amount.equals(remainingCommission)) {
+          await tx.commission.update({
+            where: { id: commission.id },
+            data: { status: "PAID" },
+          });
+          const outstandingCommissions = await tx.commission.count({
+            where: { leadId: commission.leadId, status: { in: ["APPROVED", "PENDING"] } },
+          });
+          if (!outstandingCommissions) {
+            const paidLead = await tx.lead.updateMany({
+              where: { id: commission.leadId, status: "APPROVED" },
+              data: { status: "PAID" },
+            });
+            if (paidLead.count) {
+              await writeAudit(tx, admin.id, "LEAD_STATUS_CHANGED", "Lead", commission.leadId, {
+                from: "APPROVED",
+                to: "PAID",
+              });
+            }
+          }
+        }
       }
 
       await tx.walletTransaction.create({
@@ -1072,32 +1309,40 @@ export async function confirmPayoutPayment(formData: FormData) {
 
 const profileSchema = z.object({
   name: z.string().trim().min(2).max(100),
-  email: z.string().trim().email().max(254).transform((value) => value.toLowerCase()),
   businessName: z.string().trim().max(120),
   department: z.string().trim().max(120),
   address: z.string().trim().max(500),
-  panNumber: z.string().trim().toUpperCase().regex(/^[A-Z]{5}[0-9]{4}[A-Z]$/),
+  phone: z.string().trim().max(16),
+  panNumber: z.string().trim().max(10).toUpperCase(),
 });
 
 export async function updateOwnProfile(formData: FormData) {
   const user = await requireRole(["EMPLOYEE", "PARTNER"]);
   const parsed = profileSchema.safeParse({
     name: formString(formData, "name"),
-    email: formString(formData, "email"),
     businessName: formString(formData, "businessName"),
     department: formString(formData, "department"),
     address: formString(formData, "address"),
+    phone: formString(formData, "phone"),
     panNumber: formString(formData, "panNumber"),
   });
   const path = user.role === "EMPLOYEE" ? `${employeePath}/profile` : `${partnerPath}/profile`;
   if (!parsed.success) fail(path, "Enter a valid name and profile details.");
+  if (
+    user.role === "PARTNER" &&
+    (parsed.data.address.length < 5 ||
+      !/^\+?[1-9]\d{7,14}$/.test(parsed.data.phone) ||
+      (parsed.data.panNumber !== "" &&
+        !/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(parsed.data.panNumber)))
+  ) {
+    fail(path, "Enter an address, valid phone number, and valid PAN before submitting verification.");
+  }
   try {
     await prisma.$transaction(async (tx) => {
       await tx.user.update({
         where: { id: user.id },
         data: {
           name: parsed.data.name,
-          ...(user.role === "PARTNER" ? { email: parsed.data.email } : {}),
         },
       });
       if (user.role === "EMPLOYEE") {
@@ -1107,12 +1352,22 @@ export async function updateOwnProfile(formData: FormData) {
           create: { userId: user.id, department: parsed.data.department || null },
         });
       } else {
+        const existingProfile = await tx.partnerProfile.findUnique({
+          where: { userId: user.id },
+          select: { panEncrypted: true },
+        });
+        if (!existingProfile?.panEncrypted && !parsed.data.panNumber) {
+          fail(path, "Enter a valid PAN before submitting your profile for verification.");
+        }
         await tx.partnerProfile.upsert({
           where: { userId: user.id },
           update: {
             businessName: parsed.data.businessName || null,
             address: parsed.data.address,
-            panEncrypted: encryptField(parsed.data.panNumber),
+            phoneEncrypted: encryptField(parsed.data.phone),
+            ...(parsed.data.panNumber
+              ? { panEncrypted: encryptField(parsed.data.panNumber) }
+              : {}),
             verificationStatus: "PENDING",
             verificationSubmittedAt: new Date(),
             verificationReviewedAt: null,
@@ -1123,12 +1378,26 @@ export async function updateOwnProfile(formData: FormData) {
             userId: user.id,
             businessName: parsed.data.businessName || null,
             address: parsed.data.address,
+            phoneEncrypted: encryptField(parsed.data.phone),
             panEncrypted: encryptField(parsed.data.panNumber),
             verificationStatus: "PENDING",
             verificationSubmittedAt: new Date(),
           },
         });
         await writeAudit(tx, user.id, "SUBMIT_FOR_VERIFICATION", "PartnerProfile", user.id);
+        const assignments = await tx.employeePartner.findMany({
+          where: { partnerUserId: user.id },
+          select: { employeeUserId: true },
+        });
+        if (assignments.length) {
+          await tx.notification.createMany({
+            data: assignments.map(({ employeeUserId }) => ({
+              userId: employeeUserId,
+              title: "Partner profile submitted",
+              message: "An assigned Partner submitted profile details for verification.",
+            })),
+          });
+        }
       }
     });
   } catch (error) {
@@ -1178,7 +1447,6 @@ export async function reviewPartnerProfile(formData: FormData) {
 
     await writeAudit(tx, employee.id, "PROFILE_VERIFICATION", "PartnerProfile", partnerUserId, {
       decision,
-      ...(decision === "APPROVED" ? {} : { reason }),
     });
     await tx.notification.create({
       data: {
@@ -1199,16 +1467,12 @@ export async function savePlatformSetting(formData: FormData) {
   const actor = await requireRole(["ADMIN"]);
   const key = formString(formData, "key");
   const value = formString(formData, "value");
-  const allowedKeys = ["demo_mode", "commission_currency", "support_email"];
+  const allowedKeys = ["support_email"];
   if (!allowedKeys.includes(key) || !value || value.length > 200) {
-    fail(`${adminPath}/settings`, "Choose an approved setting and enter a value of 1–200 characters.");
+    fail(`${adminPath}/settings`, "Enter a valid support email address.");
   }
-  if (
-    (key === "demo_mode" && value !== "true") ||
-    (key === "commission_currency" && value !== "INR") ||
-    (key === "support_email" && !z.string().email().safeParse(value).success)
-  ) {
-    fail(`${adminPath}/settings`, "Demo mode must stay enabled, currency must remain INR, and the support email must be valid.");
+  if (!z.string().email().max(254).safeParse(value).success) {
+    fail(`${adminPath}/settings`, "Enter a valid support email address.");
   }
   await prisma.$transaction(async (tx) => {
     await tx.platformSetting.upsert({
@@ -1219,4 +1483,141 @@ export async function savePlatformSetting(formData: FormData) {
     await writeAudit(tx, actor.id, "UPDATE", "PlatformSetting", key);
   });
   finish(`${adminPath}/settings`, "Setting saved.");
+}
+
+export async function updateAdminProfile(formData: FormData) {
+  const admin = await requireRole(["ADMIN"]);
+  const parsed = z.object({
+    name: z.string().trim().min(2).max(100),
+    email: z.string().trim().email().max(254).transform((value) => value.toLowerCase()),
+  }).safeParse({
+    name: formString(formData, "name"),
+    email: formString(formData, "email"),
+  });
+  const path = `${adminPath}/profile`;
+  if (!parsed.success) fail(path, "Enter a valid name and email address.");
+  try {
+    await prisma.$transaction(async (tx) => {
+      await tx.user.update({
+        where: { id: admin.id },
+        data: parsed.data,
+      });
+      await writeAudit(tx, admin.id, "UPDATE", "User", admin.id, {
+        role: "ADMIN",
+        emailChanged: parsed.data.email !== admin.email,
+      });
+    });
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+      fail(path, "That email address is already in use.");
+    }
+    throw error;
+  }
+  revalidatePath(path);
+  revalidatePath(adminPath);
+  redirect(`${path}?notice=Profile%20updated.`);
+}
+
+const announcementSchema = z.object({
+  audience: z.enum(["ALL_PARTNERS", "ONE_PARTNER"]),
+  partnerUserId: z.string().max(64),
+  announcementType: z.enum(["PLATFORM", "CAMPAIGN", "PRODUCT"]),
+  campaignId: z.string().max(64),
+  productId: z.string().max(64),
+  title: z.string().trim().min(2).max(100),
+  message: z.string().trim().min(5).max(1000),
+});
+
+export async function sendAnnouncement(formData: FormData) {
+  const admin = await requireRole(["ADMIN"]);
+  const parsed = announcementSchema.safeParse({
+    audience: formString(formData, "audience"),
+    partnerUserId: formString(formData, "partnerUserId"),
+    announcementType: formString(formData, "announcementType"),
+    campaignId: formString(formData, "campaignId"),
+    productId: formString(formData, "productId"),
+    title: formString(formData, "title"),
+    message: formString(formData, "message"),
+  });
+  const path = `${adminPath}/announcements`;
+  if (!parsed.success) fail(path, "Enter a title and message, and choose a valid Partner audience.");
+
+  let contextLabel = "";
+  if (parsed.data.announcementType === "CAMPAIGN") {
+    if (parsed.data.productId) fail(path, "Choose either a campaign or product announcement.");
+    const campaign = await prisma.campaign.findFirst({
+      where: { id: parsed.data.campaignId, status: "ACTIVE" },
+      select: { name: true },
+    });
+    if (!campaign) fail(path, "Choose an active campaign for this announcement.");
+    contextLabel = `Campaign · ${campaign.name}`;
+  } else if (parsed.data.announcementType === "PRODUCT") {
+    if (parsed.data.campaignId) fail(path, "Choose either a campaign or product announcement.");
+    const product = await prisma.product.findFirst({
+      where: { id: parsed.data.productId, active: true },
+      select: { name: true },
+    });
+    if (!product) fail(path, "Choose a live product for this announcement.");
+    contextLabel = `Product · ${product.name}`;
+  } else if (parsed.data.campaignId || parsed.data.productId) {
+    fail(path, "Remove campaign or product selection from a platform announcement.");
+  }
+
+  const recipients = await prisma.user.findMany({
+    where: {
+      role: "PARTNER",
+      status: "ACTIVE",
+      ...(parsed.data.audience === "ONE_PARTNER"
+        ? { id: parsed.data.partnerUserId }
+        : {}),
+    },
+    select: { id: true },
+  });
+  if (parsed.data.audience === "ONE_PARTNER" && !recipients.length) {
+    fail(path, "Choose an active Partner account.");
+  }
+
+  await prisma.$transaction(async (tx) => {
+    if (recipients.length) {
+      await tx.notification.createMany({
+        data: recipients.map(({ id }) => ({
+          userId: id,
+          title: contextLabel
+            ? `${contextLabel}: ${parsed.data.title}`
+            : parsed.data.title,
+          message: parsed.data.message,
+        })),
+      });
+    }
+    await writeAudit(tx, admin.id, "SEND_ANNOUNCEMENT", "Notification", "partners", {
+      audience: parsed.data.audience,
+      announcementType: parsed.data.announcementType,
+      ...(parsed.data.campaignId ? { campaignId: parsed.data.campaignId } : {}),
+      ...(parsed.data.productId ? { productId: parsed.data.productId } : {}),
+      recipientCount: recipients.length,
+    });
+  });
+  revalidatePath(path);
+  revalidatePath(`${partnerPath}/notifications`);
+  redirect(`${path}?notice=Announcement%20sent%20to%20${recipients.length}%20Partner(s).`);
+}
+
+export async function markNotificationRead(formData: FormData) {
+  const user = await requireRole(["ADMIN", "EMPLOYEE", "PARTNER"]);
+  const notificationId = formString(formData, "notificationId");
+  if (!notificationId) fail(`/${user.role.toLowerCase()}/notifications`, "Choose a valid notification.");
+  const notification = await prisma.notification.findFirst({
+    where: { id: notificationId, userId: user.id },
+    select: { readAt: true },
+  });
+  const path = `/${user.role.toLowerCase()}/notifications`;
+  if (!notification) fail(path, "Notification not found.");
+  if (!notification.readAt) {
+    await prisma.notification.updateMany({
+      where: { id: notificationId, userId: user.id, readAt: null },
+      data: { readAt: new Date() },
+    });
+  }
+  revalidatePath(path);
+  redirect(`${path}?notice=Notification%20updated.`);
 }

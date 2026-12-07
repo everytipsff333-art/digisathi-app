@@ -25,13 +25,17 @@ enum CampaignStatus {
 }
 
 enum LeadStatus {
+  RAW
   NEW
   ASSIGNED
   CONTACTED
   IN_PROGRESS
+  PENDING
   APPROVED
   REJECTED
+  ACTION_REQUIRED
   COMPLETED
+  PAID
 }
 
 enum CommissionStatus {
@@ -44,8 +48,33 @@ enum CommissionStatus {
 enum PayoutStatus {
   PENDING
   APPROVED
+  PARTIALLY_PAID
   REJECTED
+  PAID
   DEMO_COMPLETED
+}
+
+enum CommissionType {
+  FIXED
+  PERCENTAGE
+}
+
+enum ProfileVerificationStatus {
+  NOT_SUBMITTED
+  PENDING
+  APPROVED
+  REJECTED
+  CORRECTIONS_REQUESTED
+}
+
+enum PayoutMethod {
+  UPI
+  BANK
+}
+
+enum WalletTransactionType {
+  CREDIT
+  DEBIT
 }
 
 model User {
@@ -59,6 +88,7 @@ model User {
   updatedAt          DateTime             @updatedAt
   employeeProfile    EmployeeProfile?
   partnerProfile     PartnerProfile?
+  partnerProfilesReviewed PartnerProfile[] @relation("PartnerProfileReviewer")
   employeeAssignments EmployeePartner[]    @relation("EmployeeAssignments")
   partnerAssignments EmployeePartner[]    @relation("PartnerAssignments")
   ownedLeads         Lead[]               @relation("LeadPartner")
@@ -68,9 +98,13 @@ model User {
   commissions        Commission[]
   payoutRequests     PayoutRequest[]      @relation("PayoutPartner")
   reviewedPayouts    PayoutRequest[]      @relation("PayoutReviewer")
+  confirmedPayouts   PayoutRequest[]      @relation("PayoutConfirmer")
   notifications      Notification[]
   auditEvents        AuditLog[]           @relation("AuditActor")
   settingsUpdated    PlatformSetting[]    @relation("SettingsUpdater")
+  walletTransactions WalletTransaction[]  @relation("WalletTransactionActor")
+  walletEntries      WalletTransaction[]  @relation("WalletOwner")
+  payoutPaymentsConfirmed PayoutPayment[]   @relation("PayoutPaymentConfirmer")
 
   @@index([role, status])
 }
@@ -85,12 +119,22 @@ model EmployeeProfile {
 }
 
 model PartnerProfile {
-  id           String   @id @default(cuid())
-  userId       String   @unique
-  businessName String?
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
-  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  id                     String                    @id @default(cuid())
+  userId                 String                    @unique
+  businessName           String?
+  address                String?
+  panEncrypted           String?
+  verificationStatus     ProfileVerificationStatus @default(NOT_SUBMITTED)
+  verificationSubmittedAt DateTime?
+  verificationReviewedAt DateTime?
+  verificationReviewerId String?
+  verificationReason     String?
+  createdAt              DateTime                  @default(now())
+  updatedAt              DateTime                  @updatedAt
+  user                   User                      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  verificationReviewer   User?                     @relation("PartnerProfileReviewer", fields: [verificationReviewerId], references: [id], onDelete: SetNull)
+
+  @@index([verificationStatus, verificationSubmittedAt])
 }
 
 model EmployeePartner {
@@ -110,6 +154,10 @@ model Product {
   name             String
   category         String
   description      String       @default("")
+  imageUrl         String?
+  termsAndConditions String     @default("")
+  payoutExplanation String      @default("")
+  commissionType   CommissionType @default(FIXED)
   commissionAmount Decimal      @default(0) @db.Decimal(12, 2)
   active           Boolean      @default(true)
   createdAt        DateTime     @default(now())
@@ -148,12 +196,23 @@ model CampaignProduct {
 
 model Lead {
   id                 String        @id @default(cuid())
+  leadCode           String?       @unique
   partnerUserId      String
   assignedEmployeeId String?
   productId          String
   customerLabel      String
+  customerName       String?
+  customerPhoneEncrypted String?
+  customerState      String?
+  customerDistrict   String?
+  customerPinCode    String?
+  productNameSnapshot String?
+  productCategorySnapshot String?
+  commissionTypeSnapshot CommissionType?
+  commissionAmountSnapshot Decimal? @db.Decimal(12, 2)
+  statusReason       String?
   note               String        @default("")
-  status             LeadStatus    @default(NEW)
+  status             LeadStatus    @default(RAW)
   createdAt          DateTime      @default(now())
   updatedAt          DateTime      @updatedAt
   partner            User          @relation("LeadPartner", fields: [partnerUserId], references: [id], onDelete: Cascade)
@@ -162,6 +221,7 @@ model Lead {
   referral           Referral?
   followUps          FollowUp[]
   commission         Commission?
+  walletTransaction  WalletTransaction?
 
   @@index([partnerUserId, createdAt])
   @@index([assignedEmployeeId, status])
@@ -206,6 +266,7 @@ model Commission {
   lead          Lead             @relation(fields: [leadId], references: [id], onDelete: Cascade)
   partner       User             @relation(fields: [partnerUserId], references: [id], onDelete: Cascade)
   product       Product          @relation(fields: [productId], references: [id], onDelete: Restrict)
+  payoutAllocations PayoutAllocation[]
 
   @@index([partnerUserId, status])
   @@index([productId, status])
@@ -215,6 +276,17 @@ model PayoutRequest {
   id             String       @id @default(cuid())
   partnerUserId  String
   amount         Decimal      @db.Decimal(12, 2)
+  method         PayoutMethod @default(UPI)
+  upiIdEncrypted String?
+  accountHolderName String?
+  bankName       String?
+  accountNumberEncrypted String?
+  ifscCode       String?
+  acknowledgedAt DateTime?
+  paidAmount     Decimal      @default(0) @db.Decimal(12, 2)
+  paymentReference String?
+  paidAt         DateTime?
+  confirmedById  String?
   status         PayoutStatus @default(PENDING)
   demoNotice     String       @default("DEMO ONLY — no money is transferred.")
   requestedAt    DateTime     @default(now())
@@ -222,9 +294,60 @@ model PayoutRequest {
   reviewedById   String?
   partner        User         @relation("PayoutPartner", fields: [partnerUserId], references: [id], onDelete: Cascade)
   reviewedBy     User?        @relation("PayoutReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+  confirmedBy    User?        @relation("PayoutConfirmer", fields: [confirmedById], references: [id], onDelete: SetNull)
+  payments       PayoutPayment[]
 
   @@index([partnerUserId, requestedAt])
   @@index([status, requestedAt])
+}
+
+model PayoutPayment {
+  id              String   @id @default(cuid())
+  payoutRequestId String
+  amount          Decimal  @db.Decimal(12, 2)
+  reference       String?
+  idempotencyKey  String   @unique
+  confirmedById   String
+  createdAt       DateTime @default(now())
+  payoutRequest   PayoutRequest @relation(fields: [payoutRequestId], references: [id], onDelete: Restrict)
+  confirmedBy     User     @relation("PayoutPaymentConfirmer", fields: [confirmedById], references: [id], onDelete: Restrict)
+  walletTransaction WalletTransaction?
+  allocations      PayoutAllocation[]
+
+  @@index([payoutRequestId, createdAt])
+}
+
+model PayoutAllocation {
+  id              String        @id @default(cuid())
+  payoutPaymentId String
+  commissionId    String
+  amount          Decimal       @db.Decimal(12, 2)
+  createdAt       DateTime      @default(now())
+  payoutPayment   PayoutPayment @relation(fields: [payoutPaymentId], references: [id], onDelete: Restrict)
+  commission      Commission    @relation(fields: [commissionId], references: [id], onDelete: Restrict)
+
+  @@unique([payoutPaymentId, commissionId])
+  @@index([commissionId, createdAt])
+}
+
+model WalletTransaction {
+  id              String               @id @default(cuid())
+  partnerUserId   String
+  type            WalletTransactionType
+  amount          Decimal              @db.Decimal(12, 2)
+  leadId          String?              @unique
+  payoutPaymentId String?              @unique
+  actorId         String
+  description     String
+  idempotencyKey  String               @unique
+  createdAt       DateTime             @default(now())
+  partner         User                 @relation("WalletOwner", fields: [partnerUserId], references: [id], onDelete: Restrict)
+  actor           User                 @relation("WalletTransactionActor", fields: [actorId], references: [id], onDelete: Restrict)
+  lead            Lead?                @relation(fields: [leadId], references: [id], onDelete: Restrict)
+  payoutPayment   PayoutPayment?       @relation(fields: [payoutPaymentId], references: [id], onDelete: Restrict)
+
+  @@index([partnerUserId, createdAt])
+  @@index([partnerUserId, type, createdAt])
 }
 
 model Notification {
